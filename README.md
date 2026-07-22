@@ -115,7 +115,9 @@ OpenTalk/
 │   └── tests/                   # 359 测试
 ├── frontend/
 │   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + useWebSocket
-└── docs/                        # 需求规格 + 实现计划 + 开放问题
+├── docs/                        # 需求规格 + 实现计划（01-05）
+├── CLAUDE.md                    # 项目规则（变更同步 README + changelog）
+└── changelog.html               # 更新日志（时间线网页）
 ```
 
 ---
