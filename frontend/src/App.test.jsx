@@ -362,3 +362,51 @@ describe('App TTS synthesis (plan §12 R2)', function () {
     expect(btn.textContent).toBe('合成语音')
   })
 })
+
+/**
+ * P3.3: top-level 对话/历史 tab toggle mounts HistoryPanel on demand.
+ *
+ * App defaults to 'chat', so the HistoryPanel (and its /api/sessions fetch)
+ * only appear after clicking 历史. fetch is fully mocked.
+ */
+describe('App history tab (P3.3)', function () {
+  afterEach(function () {
+    cleanup()
+    vi.unstubAllGlobals()
+    delete window.__TEMPLATES_FETCH__
+  })
+
+  it('mounts in chat view and reveals HistoryPanel only after clicking 历史', async function () {
+    var sessionsCalls = 0
+    installGlobalFetch(function (url) {
+      var u = String(url)
+      if (u.indexOf('/api/sessions') === 0) {
+        sessionsCalls += 1
+        return { body: { sessions: [], total: 0 } }
+      }
+      return { body: defaultProviderBody() }
+    })
+    window.__TEMPLATES_FETCH__ = function () {
+      return Promise.resolve({ templates: [] })
+    }
+    var container = render(React.createElement(App)).container
+
+    // Default chat view: no history panel, no sessions fetch yet.
+    expect(container.querySelector('[data-testid="history-panel"]')).toBeNull()
+    expect(sessionsCalls).toBe(0)
+
+    act(function () {
+      fireEvent.click(container.querySelector('[data-testid="tab-history"]'))
+    })
+    await waitFor(function () {
+      expect(container.querySelector('[data-testid="history-panel"]')).not.toBeNull()
+    })
+    expect(sessionsCalls).toBeGreaterThan(0)
+
+    // Switching back to chat unmounts the panel.
+    act(function () {
+      fireEvent.click(container.querySelector('[data-testid="tab-chat"]'))
+    })
+    expect(container.querySelector('[data-testid="history-panel"]')).toBeNull()
+  })
+})

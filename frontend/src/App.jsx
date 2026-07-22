@@ -2,6 +2,7 @@ import React, { useMemo, useState, useEffect, useRef } from 'react'
 import DialogueStream from './components/DialogueStream.jsx'
 import ProviderConfig from './components/ProviderConfig.jsx'
 import ConfigPanel from './components/ConfigPanel.jsx'
+import HistoryPanel from './components/HistoryPanel.jsx'
 import { useWebSocket } from './hooks/useWebSocket.js'
 
 /**
@@ -109,6 +110,14 @@ export default function App() {
   var _useStateTemplates = useState(TEMPLATES)
   var templates = _useStateTemplates[0]
   var setTemplates = _useStateTemplates[1]
+
+  // P3.3: top-level view switch between the live dialogue workspace and the
+  // session history browser. Defaults to 'chat' so the existing flow and
+  // tests are unchanged; HistoryPanel only mounts when 'history' is open,
+  // keeping the default view free of the /api/sessions fetch.
+  var _useStateView = useState('chat')
+  var view = _useStateView[0]
+  var setView = _useStateView[1]
 
   // TTS synthesis state (plan §12 R2 async job). Lifecycle:
   //   idle → synthesizing (POST accepted, polling) → done | failed
@@ -375,6 +384,27 @@ export default function App() {
     React.createElement('h1', { style: { marginTop: 0 } }, 'OpenTalk'),
     React.createElement('p', { style: { color: '#666' } }, 'Dual-agent emergent interview dialogue system.'),
 
+    // P3.3: view tabs — switch between the live dialogue workspace and the
+    // session history browser.
+    React.createElement(
+      'div',
+      { style: { display: 'flex', gap: '0.25rem', marginBottom: '1rem' } },
+      React.createElement('button', {
+        onClick: function () {
+          setView('chat')
+        },
+        style: tabStyle(view === 'chat'),
+        'data-testid': 'tab-chat',
+      }, '对话'),
+      React.createElement('button', {
+        onClick: function () {
+          setView('history')
+        },
+        style: tabStyle(view === 'history'),
+        'data-testid': 'tab-history',
+      }, '历史'),
+    ),
+
     // Top: topic + template + start/stop
     React.createElement(
       'div',
@@ -587,7 +617,30 @@ export default function App() {
       },
       React.createElement(DialogueStream, { events: events }),
     ),
+
+    // P3.3: session history browser. Toggled by the 对话/历史 tabs above;
+    // mounted on demand so the /api/sessions fetch only fires when the user
+    // opens the history view.
+    view === 'history'
+      ? React.createElement(
+          'div',
+          { style: { marginTop: '1rem' } },
+          React.createElement(HistoryPanel, { key: 'history-panel' }),
+        )
+      : null,
   )
+}
+
+function tabStyle(active) {
+  return {
+    padding: '6px 14px',
+    fontSize: 14,
+    background: active ? '#1f6feb' : '#f6f8fa',
+    color: active ? '#fff' : '#333',
+    border: '1px solid #d0d7de',
+    borderRadius: 4,
+    cursor: 'pointer',
+  }
 }
 
 function buttonStyle(bg, disabled) {

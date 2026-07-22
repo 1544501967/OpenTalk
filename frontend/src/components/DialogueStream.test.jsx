@@ -132,4 +132,23 @@ describe('DialogueStream component', function () {
     rerender(React.createElement(DialogueStream, { events: MOCK_EVENTS }))
     expect(_render.container.querySelectorAll('[data-kind="sentence"]').length).toBe(3)
   })
+
+  it('colors arbitrary speaker ids distinctly (e.g. replayed host/guest)', function () {
+    // Saved transcripts use role ids (host/guest) instead of agent_a/agent_b.
+    // Both must get a non-default, distinct color so replay stays legible.
+    var events = [
+      { type: 'sentence', speaker: 'host', text: '主持人发言。' },
+      { type: 'sentence', speaker: 'guest', text: '嘉宾回应。' },
+    ]
+    var container = render(React.createElement(DialogueStream, { events: events })).container
+    var host = container.querySelector('[data-speaker="host"]')
+    var guest = container.querySelector('[data-speaker="guest"]')
+    expect(host).not.toBeNull()
+    expect(guest).not.toBeNull()
+    // Neither falls back to the old gray default.
+    expect(host.style.color).not.toBe('#333')
+    expect(guest.style.color).not.toBe('#333')
+    // Distinct hues.
+    expect(host.style.color).not.toBe(guest.style.color)
+  })
 })

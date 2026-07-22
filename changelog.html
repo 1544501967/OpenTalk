@@ -62,6 +62,23 @@
 </header>
 
 <div class="timeline">
+  <div class="entry">
+    <div class="meta">
+      <span class="version">v0.7.0</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag feat">feat</span>
+    </div>
+    <h3>会话历史存储（SQLite）</h3>
+    <ul>
+      <li>SQLite 持久化历史会话（<code>storage/db.py</code>，stdlib sqlite3，无新依赖）</li>
+      <li>会话结束自动存（dispatcher finalize hook）+ TTS 完成回填 audio_path</li>
+      <li>历史 API（<code>routers/sessions.py</code>，不堆 main.py）：列表 + 搜索 + 筛选 + 详情 + 音频 + 删除</li>
+      <li>前端历史面板：列表 + 搜索 + 筛选 + 查看文字（复用 DialogueStream）+ 播放语音 + 删除</li>
+      <li>wav 留文件 SQLite 存路径（不 BLOB）</li>
+      <li>+30 后端 / +22 前端测试</li>
+    </ul>
+  </div>
+
   <div class="entry fix">
     <div class="meta">
       <span class="version">v0.6.2</span>

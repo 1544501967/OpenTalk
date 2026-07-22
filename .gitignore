@@ -27,6 +27,7 @@ dist/
 # Project data
 transcripts/
 *.transcript.json
+data/
 
 # OS
 .DS_Store

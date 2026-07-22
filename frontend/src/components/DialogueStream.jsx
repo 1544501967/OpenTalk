@@ -25,6 +25,18 @@ var SPEAKER_LABELS = {
   agent_b: 'B',
 }
 
+// Palette + stateless hash for speaker ids outside the agent_a/agent_b map
+// (e.g. saved transcripts use role ids like "host"/"guest"). Keeps the live
+// agent colors untouched while giving replayed transcripts distinct hues.
+var FALLBACK_PALETTE = ['#0969da', '#1f883d', '#8250df', '#bf3989', '#bc4c00']
+function fallbackSpeakerColor(speaker) {
+  var hash = 0
+  for (var i = 0; i < speaker.length; i++) {
+    hash = (hash * 31 + speaker.charCodeAt(i)) | 0
+  }
+  return FALLBACK_PALETTE[Math.abs(hash) % FALLBACK_PALETTE.length]
+}
+
 /**
  * Build a list of renderable items from the raw event stream.
  * Each item is one of:
@@ -95,7 +107,7 @@ export default function DialogueStream(props) {
     { 'data-testid': 'dialogue-stream', style: { lineHeight: 1.6 } },
     items.map(function (item) {
       if (item.kind === 'sentence') {
-        var color = SPEAKER_COLORS[item.speaker] || '#333'
+        var color = SPEAKER_COLORS[item.speaker] || fallbackSpeakerColor(item.speaker || '')
         var label = SPEAKER_LABELS[item.speaker] || item.speaker
         return React.createElement(
           'div',

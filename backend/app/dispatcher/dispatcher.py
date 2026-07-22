@@ -43,11 +43,13 @@ errors are exceptional).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -62,6 +64,7 @@ from app.dispatcher.ws_sender import (
 from app.interruption.executor import apply_interruption
 from app.interruption.rule_candidates import is_candidate
 from app.llm.sentence_stream import Segment
+from app.storage.db import save_session as _history_save_session
 from app.transcript.accumulator import (
     TranscriptAccumulator,
     WSEvent,
@@ -864,6 +867,51 @@ def _safe_close_turn(
 # ---------------------------------------------------------------------------
 
 
+async def _persist_session_history(
+    accumulator: TranscriptAccumulator, out_dir: str | Path
+) -> None:
+    """Auto-save session metadata to the SQLite history store.
+
+    Builds the row from the accumulator's frozen transcript + the export
+    directory, then writes it off the event loop. The wav path is filled
+    only if a ``.tts.wav`` already exists at export time (TTS is normally a
+    later, user-triggered action — the TTS completion hook in main.py
+    patches ``audio_path`` onto this row once synthesis finishes).
+
+    Never raises: history persistence is best-effort and must not break the
+    session-end path that just exported a transcript successfully.
+    """
+    try:
+        transcript = accumulator.get_transcript()
+        segment_count = sum(len(m.segments) for m in transcript.messages)
+        config_json = json.dumps(
+            transcript.config.model_dump(mode="json"), ensure_ascii=False
+        )
+        out_root = Path(out_dir)
+        transcript_path = out_root / f"{transcript.session_id}.json"
+        audio_path = out_root / f"{transcript.session_id}.tts.wav"
+        record = {
+            "session_id": transcript.session_id,
+            "topic": transcript.topic,
+            "template": transcript.template,
+            # Wall-clock ISO timestamp; the transcript only tracks monotonic
+            # time (for duration), so the session-end moment is the best
+            # "created_at" we can persist.
+            "created_at": datetime.now().astimezone().isoformat(),
+            "duration_seconds": float(transcript.metrics.duration_seconds),
+            "segment_count": int(segment_count),
+            "interruption_count": int(len(transcript.interruptions)),
+            "config_json": config_json,
+            "transcript_path": str(transcript_path),
+            "audio_path": str(audio_path) if audio_path.is_file() else None,
+            "fallback_count": None,
+        }
+        await asyncio.to_thread(_history_save_session, record)
+        logger.info("session history saved: session=%s", transcript.session_id)
+    except Exception as exc:
+        logger.warning("session history save failed: %s", exc)
+
+
 async def _finalize_and_export(
     *,
     accumulator: TranscriptAccumulator,
@@ -936,6 +984,13 @@ async def _finalize_and_export(
         )
     except Exception as exc:
         logger.error("transcript export failed: %s", exc)
+
+    # 4b. Persist session metadata to the SQLite history store so the
+    #     history API can list/search/replay this session. Best-effort —
+    #     a storage failure must never mask the transcript export that
+    #     just succeeded (or the sentinel below). sqlite write runs off
+    #     the event loop via asyncio.to_thread.
+    await _persist_session_history(accumulator, out_dir)
 
     # 5. Signal the ws_sender task to drain + exit. Use put_nowait: by now
     #    the queue is usually empty; if it's somehow full we still want

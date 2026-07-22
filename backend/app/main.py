@@ -67,6 +67,11 @@ from app.tts.mimo_client import (
     MimoRequestError,
     MimoResponseError,
 )
+# Session-history store (SQLite) + history API router. Kept in a sibling
+# package so main.py only registers the router here — all routes live in
+# app/routers/sessions.py (CLAUDE.md file-length guard on main.py).
+from app.routers import sessions as sessions_router
+from app.storage.db import init_db, update_audio_path
 
 # P3.3: configure structured JSON logging as soon as the app module loads
 # so even import-time log records flow through our formatter. The env
@@ -97,6 +102,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# History API (browse / search / detail / delete past sessions). All routes
+# live in app/routers/sessions.py; main.py only registers the router here.
+app.include_router(sessions_router.router)
+
+# Ensure the SQLite history DB + sessions table exist before the first
+# request. Idempotent; per-call schema insurance lives in storage.db._connect
+# so correctness does not depend on this line, but creating the default
+# data/opentalk.db up front avoids a first-write race.
+init_db()
 
 # Directory exporter writes into. Overridable via env for tests / deployments.
 TRANSCRIPTS_DIR: Path = Path(os.environ.get("OPEN_TALK_TRANSCRIPTS_DIR", "transcripts"))
@@ -770,6 +785,24 @@ async def _run_tts_job(job_id: str, transcript: dict) -> None:
             report.total_segments,
             report.fallback_count,
         )
+        # Persist the wav path onto the session-history row so the history
+        # API can stream it later. Best-effort: TTS may run before the
+        # session row exists (e.g. legacy transcript) — update returns
+        # False silently in that case. sqlite write runs off the loop.
+        try:
+            updated = await asyncio.to_thread(
+                update_audio_path,
+                state.session_id,
+                str(out_path),
+                report.fallback_count,
+            )
+            if not updated:
+                logger.debug(
+                    "history row missing for session=%s; audio_path not saved",
+                    state.session_id,
+                )
+        except Exception as exc:  # pragma: no cover - history must never break TTS
+            logger.warning("could not update history audio_path: %s", exc)
     except MimoAuthError as exc:
         state.status = "failed"
         state.error_code = "auth"
