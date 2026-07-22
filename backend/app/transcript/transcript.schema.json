@@ -1,0 +1,380 @@
+{
+  "$defs": {
+    "AgentRecord": {
+      "description": "Persistable snapshot of a session participant.\n\nPlan §4.5: ``interrupt_tendency`` is Judge-only metadata. We persist it\nin the transcript so offline analysis can correlate judge decisions with\nthe per-agent bias — it is never consumed by the agent itself.",
+      "properties": {
+        "id": {
+          "description": "Stable speaker id used in WS events.",
+          "title": "Id",
+          "type": "string"
+        },
+        "role": {
+          "description": "Human-readable role label (e.g. 主持人 / 嘉宾).",
+          "title": "Role",
+          "type": "string"
+        },
+        "persona": {
+          "description": "Full persona prompt text.",
+          "title": "Persona",
+          "type": "string"
+        },
+        "stance": {
+          "description": "Concise stance summary on the topic.",
+          "title": "Stance",
+          "type": "string"
+        },
+        "interrupt_tendency": {
+          "description": "Judge-side bias in [0, 1]; not part of the agent prompt.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Interrupt Tendency",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "role",
+        "persona",
+        "stance",
+        "interrupt_tendency"
+      ],
+      "title": "AgentRecord",
+      "type": "object"
+    },
+    "InterruptConfig": {
+      "description": "Authoritative interruption-tuning schema (plan §4.5).",
+      "properties": {
+        "interrupt_frequency": {
+          "default": 0.3,
+          "description": "Base probability of firing an interruption at a candidate point.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Interrupt Frequency",
+          "type": "number"
+        },
+        "candidate_rules": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "description": "Per-rule on/off switches for the rule pre-filter.",
+          "title": "Candidate Rules",
+          "type": "object"
+        },
+        "judge_temperature": {
+          "default": 0.3,
+          "description": "Sampling temperature for the judge LLM call.",
+          "maximum": 2.0,
+          "minimum": 0.0,
+          "title": "Judge Temperature",
+          "type": "number"
+        },
+        "max_consecutive_interruptions": {
+          "default": 2,
+          "description": "Hard cap on consecutive interruptions before forcing a full turn.",
+          "minimum": 0,
+          "title": "Max Consecutive Interruptions",
+          "type": "integer"
+        },
+        "min_turn_sentences": {
+          "default": 1,
+          "description": "Minimum sentences a speaker must produce before becoming interruptible.",
+          "minimum": 1,
+          "title": "Min Turn Sentences",
+          "type": "integer"
+        },
+        "max_monologue_sentences": {
+          "default": 8,
+          "description": "Hard cap on sentences per speaker before forced turn-switch.",
+          "minimum": 1,
+          "title": "Max Monologue Sentences",
+          "type": "integer"
+        },
+        "cooldown_sentences": {
+          "default": 2,
+          "description": "Sentences after an interruption during which the new speaker cannot be re-interrupted.",
+          "minimum": 0,
+          "title": "Cooldown Sentences",
+          "type": "integer"
+        },
+        "version": {
+          "default": 1,
+          "description": "Monotonically increasing config version, bumped on each hot-update.",
+          "minimum": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "title": "InterruptConfig",
+      "type": "object"
+    },
+    "Interruption": {
+      "description": "One ruled-then-judged interruption event.",
+      "properties": {
+        "id": {
+          "description": "Stable interruption id (e.g. 'i1').",
+          "title": "Id",
+          "type": "string"
+        },
+        "by": {
+          "description": "Speaker id of the interrupter.",
+          "title": "By",
+          "type": "string"
+        },
+        "target": {
+          "description": "Speaker id of the interrupted speaker.",
+          "title": "Target",
+          "type": "string"
+        },
+        "at_message": {
+          "description": "Message id during which the interruption fired.",
+          "title": "At Message",
+          "type": "string"
+        },
+        "at_segment": {
+          "description": "Segment ``order`` at which the interruption fired.",
+          "minimum": 0,
+          "title": "At Segment",
+          "type": "integer"
+        },
+        "reason": {
+          "default": "",
+          "description": "Human-readable reason (from judge or rule).",
+          "title": "Reason",
+          "type": "string"
+        },
+        "rule_matched": {
+          "default": "",
+          "description": "Debug-only: name of the candidate rule that matched.",
+          "title": "Rule Matched",
+          "type": "string"
+        },
+        "judge_raw_output": {
+          "default": "",
+          "description": "Debug-only: raw LLM judge output string.",
+          "title": "Judge Raw Output",
+          "type": "string"
+        },
+        "judge_latency_ms": {
+          "default": 0.0,
+          "description": "Debug-only: judge in-q to out-q wall-clock latency in milliseconds.",
+          "minimum": 0.0,
+          "title": "Judge Latency Ms",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "by",
+        "target",
+        "at_message",
+        "at_segment"
+      ],
+      "title": "Interruption",
+      "type": "object"
+    },
+    "Message": {
+      "description": "One speaker's turn, possibly interrupted mid-flight.\n\n``content`` is the concatenation of all segment texts and is written by\nthe accumulator — downstream consumers (jq, the front-end) can read a\nsingle string instead of joining segments themselves (plan AC4).",
+      "properties": {
+        "id": {
+          "description": "Stable message id (e.g. 'm1', 'm2').",
+          "title": "Id",
+          "type": "string"
+        },
+        "speaker": {
+          "description": "Speaker id (matches AgentRecord.id).",
+          "title": "Speaker",
+          "type": "string"
+        },
+        "role": {
+          "description": "Speaker role label.",
+          "title": "Role",
+          "type": "string"
+        },
+        "content": {
+          "default": "",
+          "description": "Concatenation of all segment texts.",
+          "title": "Content",
+          "type": "string"
+        },
+        "segments": {
+          "description": "Ordered segment list; ``segments[i].order == i``.",
+          "items": {
+            "$ref": "#/$defs/MsgSegment"
+          },
+          "title": "Segments",
+          "type": "array"
+        },
+        "interrupted": {
+          "default": false,
+          "description": "True if the turn was cut off mid-flight.",
+          "title": "Interrupted",
+          "type": "boolean"
+        },
+        "interrupted_after_segment": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "If interrupted, the ``order`` of the last committed segment before the cut.",
+          "title": "Interrupted After Segment"
+        },
+        "dropped_segments": {
+          "default": 0,
+          "description": "How many in-flight segments were discarded due to interruption.",
+          "minimum": 0,
+          "title": "Dropped Segments",
+          "type": "integer"
+        },
+        "dropped_tail": {
+          "default": "",
+          "description": "Debug-only: concatenated text of the dropped in-flight segments.",
+          "title": "Dropped Tail",
+          "type": "string"
+        },
+        "timestamp": {
+          "description": "Monotonic seconds at message creation (start_turn time).",
+          "minimum": 0.0,
+          "title": "Timestamp",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "speaker",
+        "role",
+        "timestamp"
+      ],
+      "title": "Message",
+      "type": "object"
+    },
+    "Metrics": {
+      "description": "Aggregate session metrics (plan §4.4). Computed at finalize time.",
+      "properties": {
+        "total_interruptions": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Total Interruptions",
+          "type": "integer"
+        },
+        "avg_segments_per_turn": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Avg Segments Per Turn",
+          "type": "number"
+        },
+        "duration_seconds": {
+          "default": 0.0,
+          "minimum": 0.0,
+          "title": "Duration Seconds",
+          "type": "number"
+        }
+      },
+      "title": "Metrics",
+      "type": "object"
+    },
+    "MsgSegment": {
+      "description": "One segment within a :class:`Message`.\n\nCarries the metadata introduced in plan §4.4: ``is_candidate_point``\n(rule pre-filter marker), ``event_seq`` (monotonic event id used for\nreconnect alignment), ``config_version`` (snapshot of\n``InterruptConfig.version`` at production time), and ``forced_split``\ninherited from the upstream :class:`app.llm.sentence_stream.Segment`.",
+      "properties": {
+        "order": {
+          "description": "0-indexed position within the parent message.",
+          "minimum": 0,
+          "title": "Order",
+          "type": "integer"
+        },
+        "text": {
+          "description": "The segment text (one sentence-ish span).",
+          "title": "Text",
+          "type": "string"
+        },
+        "is_candidate_point": {
+          "default": false,
+          "description": "True if the rule pre-filter flagged this segment as an interruption candidate.",
+          "title": "Is Candidate Point",
+          "type": "boolean"
+        },
+        "event_seq": {
+          "description": "Monotonic event sequence number (plan §4.4); unique across the whole session.",
+          "minimum": 0,
+          "title": "Event Seq",
+          "type": "integer"
+        },
+        "config_version": {
+          "description": "Snapshot of InterruptConfig.version when this segment was produced.",
+          "minimum": 1,
+          "title": "Config Version",
+          "type": "integer"
+        },
+        "forced_split": {
+          "default": false,
+          "description": "True if the segmenter's max-length / idle fallback cut the span.",
+          "title": "Forced Split",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "order",
+        "text",
+        "event_seq",
+        "config_version"
+      ],
+      "title": "MsgSegment",
+      "type": "object"
+    }
+  },
+  "description": "The complete transcript of one session.\n\nThe accumulator maintains a single instance in memory; the exporter\nserializes it to disk at session end. ``config`` is a snapshot of the\n:class:`InterruptConfig` at session start so offline analysis can\nreproduce the conditions under which judge decisions were made.",
+  "properties": {
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
+    "topic": {
+      "title": "Topic",
+      "type": "string"
+    },
+    "template": {
+      "title": "Template",
+      "type": "string"
+    },
+    "config": {
+      "$ref": "#/$defs/InterruptConfig"
+    },
+    "agents": {
+      "items": {
+        "$ref": "#/$defs/AgentRecord"
+      },
+      "title": "Agents",
+      "type": "array"
+    },
+    "messages": {
+      "items": {
+        "$ref": "#/$defs/Message"
+      },
+      "title": "Messages",
+      "type": "array"
+    },
+    "interruptions": {
+      "items": {
+        "$ref": "#/$defs/Interruption"
+      },
+      "title": "Interruptions",
+      "type": "array"
+    },
+    "metrics": {
+      "$ref": "#/$defs/Metrics"
+    }
+  },
+  "required": [
+    "session_id",
+    "topic",
+    "template",
+    "config"
+  ],
+  "title": "SessionTranscript",
+  "type": "object"
+}
