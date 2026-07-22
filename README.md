@@ -2,7 +2,7 @@
 
 > 两个独立 AI Agent 像真人访谈一样自然对话 —— 能在合适的时机**涌现式地打断对方**。
 
-OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访谈式对话。当一个 Agent 正在阐述观点时，**中央裁判**会在合适的句子边界判定"另一方现在是否该插话"，并执行打断。整个对话**实时流式**地呈现在网页上，最终导出**带打断元数据的结构化 transcript**，可供下游 TTS 项目转成"像两个人真实对话"的语音。
+OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访谈式对话。当一个 Agent 正在阐述观点时，**中央裁判**会在合适的句子边界判定"另一方现在是否该插话"，并执行打断。整个对话**实时流式**地呈现在网页上，并支持**一键合成语音**（小米 MiMo TTS + 重叠混音），把文字对话变成"像两个人真实对话"的音频——文字→语音闭环。
 
 核心价值是**真实涌现**——不是单个 LLM 预写的剧本，而是两个独立智能体各自实时反应、互相打断的不可预测对话（同话题多次运行，产出截然不同）。
 
@@ -16,8 +16,9 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 - 🔌 **多供应商** —— 前端网页可切换 OpenAI / 智谱 GLM / DeepSeek / Moonshot / Ollama 本地，无需改代码
 - 📡 **实时流式** —— WebSocket 逐句推送，网页实时展示对话流 + 打断高亮
 - 🎛 **全参数可调** —— 打断频率、候选规则、裁判温度、最大发言轮次等网页可调
-- 📦 **结构化导出** —— 带发言者/句子/打断点/时序的 JSON transcript，供下游 TTS 消费
-- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、220+ 测试
+- 📦 **结构化导出** —— 带发言者/句子/打断点/时序的 JSON transcript
+- 🔊 **语音合成（TTS）** —— 一键把 transcript 合成"两人真实对话"音频：逐句调小米 MiMo TTS + pydub 重叠混音（打断抢话感）+ 9 种声音（host/guest 不同音色）+ 异步 job（前端按钮→下载 wav）
+- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**359 后端 + 50 前端测试**
 
 ---
 
@@ -50,8 +51,9 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 |----|------|
 | 后端 | Python 3.11+ · FastAPI · asyncio · WebSocket |
 | 前端 | React · Vite |
-| LLM | OpenAI 兼容 SDK（可切智谱 GLM / DeepSeek / Moonshot / Ollama 本地） |
-| 测试 | pytest + pytest-asyncio（后端）· vitest（前端） |
+| LLM | Anthropic 协议（anthropic SDK，可切智谱 GLM / 官方 Anthropic / 兼容网关）|
+| TTS | 小米 MiMo TTS（openai SDK，`mimo-v2.5-tts`，9 voice）+ pydub 重叠混音 |
+| 测试 | pytest + pytest-asyncio（后端 359）· vitest（前端 50）|
 
 ---
 
@@ -106,10 +108,11 @@ OpenTalk/
 │   │   ├── dispatcher/          # 发言权状态机 + WS 背压 + 重连续传
 │   │   ├── interruption/        # 规则预筛 + LLM 裁判 + judge task + 打断执行
 │   │   ├── transcript/          # accumulator + schema + 导出
-│   │   ├── llm/                 # OpenAI 兼容 client + 句切
+│   │   ├── llm/                 # Anthropic 协议 client + 句切
+│   │   ├── tts/                 # MiMo TTS client + voice 映射 + 合成 + pydub 重叠混音
 │   │   └── logging.py           # 结构化日志
 │   ├── scripts/                 # run_session / replay / eval_emergence / eval_quality
-│   └── tests/                   # 300+ 测试
+│   └── tests/                   # 359 测试
 ├── frontend/
 │   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + useWebSocket
 └── docs/                        # 需求规格 + 实现计划 + 开放问题
@@ -141,7 +144,20 @@ python backend/scripts/eval_quality.py transcripts/xxx.json     # LLM-as-judge �
 - ✅ **模型供应商配置** —— 前端切换 provider / 模型 / key，原子写 .env
 - ✅ **Phase 2** —— `interrupt_frequency` 概率门接入 + 配置热更新 + 前端 ConfigPanel 全参数可调（AC5）+ 对话 prompt 强化 + LLM-as-judge 质量评估（AC3，4.6/5）
 - ✅ **Phase 3** —— 4 模板库（访谈/辩论/师生/闲聊）+ 涌现度量脚本（AC1，diff 0.76）+ 工程加固（断线重连+event_seq 续传 / 多级容错 / partial 导出 / structlog）
-- 🔮 **未来** —— 接入独立 TTS 项目，把文字对话转成"两个人真实对话"的语音
+- ✅ **TTS 语音合成** —— 小米 MiMo TTS 接入：逐句合成 + pydub 重叠混音（抢话感）+ 9 voice（host/guest 不同音色）+ 异步 job API + 前端按钮下载 wav（359+50 测试，真实 2.95MB wav 验证）。**文字→语音闭环完成。**
+
+---
+
+## 🔮 未来畅想
+
+- 🎙 **实时语音对话** —— 边对话边出声（TTS 流式 + 前端实时播放），从"听录播"到"听直播"
+- 👥 **多 Agent 圆桌** —— >2 个 agent（3-5 人圆桌讨论 / 辩论赛），更复杂的多方打断与话题流转
+- 🎭 **音色定制** —— 接入 MiMo voice clone/design，用户自定义 agent 声音（甚至克隆自己的声音）
+- 💖 **情感感知语音** —— 语气随对话情感动态变化（激烈辩论→高昂、温情闲聊→柔和）
+- 🙋 **用户参与** —— 人加入对话（实时插话 / 提问），人机混合访谈
+- 🌐 **多语言 / 跨语言** —— 中英 mix、实时翻译 + 双语语音
+- 🚀 **产品化** —— 一键部署（Docker）、会话分享链接、订阅制、移动端
+- 🎨 **视觉化** —— agent 头像 / 表情 / 实时字幕，播客式呈现
 
 ---
 
