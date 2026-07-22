@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ValidationError
 
 from app.agents.personas import (
@@ -59,6 +60,13 @@ from app.logging import (
     configure_logging,
 )
 from app.transcript.accumulator import TranscriptAccumulator, WSEvent
+from app.tts import synthesize_session
+from app.tts.mimo_client import (
+    MimoAuthError,
+    MimoConfigError,
+    MimoRequestError,
+    MimoResponseError,
+)
 
 # P3.3: configure structured JSON logging as soon as the app module loads
 # so even import-time log records flow through our formatter. The env
@@ -649,6 +657,247 @@ async def get_transcript(session_id: str, debug: int = 0) -> dict:
     except json.JSONDecodeError as exc:
         logger.error("corrupt transcript at %s: %s", path, exc)
         raise HTTPException(status_code=500, detail="corrupt transcript") from exc
+
+
+# ---------------------------------------------------------------------------
+# TTS download MVP (plan §4 / Revision 2 R2): async job API
+# ---------------------------------------------------------------------------
+#
+# ``POST /api/tts/{session_id}`` kicks off a background synthesis job and
+# returns ``{job_id}`` immediately (202). Synthesizing a full session is
+# slow (one MiMo call per segment) and the pydub mix is CPU-bound, so a
+# synchronous handler would (a) blow past reverse-proxy 60s timeouts and
+# (b) block the event loop (starving /health). The job pattern fixes both.
+#
+# State lives in the module-level ``_TTS_JOBS`` registry, mirroring the
+# ``_SESSION_REGISTRY`` reconnect pattern. Like that registry it is
+# single-process uvicorn only (multi-worker needs Redis — Phase 2).
+#
+# Lifecycle: pending → done|failed → (TTL evict after TTS_JOB_TTL_SECONDS).
+# Each ``TTSJobState`` holds a strong reference to its background ``task``
+# (asyncio GCs fire-and-forget tasks otherwise — see _SessionState.sender_task).
+
+TTS_JOB_TTL_SECONDS: float = float(
+    os.environ.get("OPEN_TALK_TTS_JOB_TTL_SECONDS", "600")
+)
+# Silence-fallback ratio above which the job surfaces a ``high_silence_ratio``
+# warning so the front-end can flag a degraded render (R6).
+HIGH_SILENCE_RATIO: float = 0.3
+
+
+@dataclass
+class TTSJobState:
+    """One TTS synthesis job's mutable state."""
+
+    job_id: str
+    session_id: str
+    status: str = "pending"  # pending | done | failed
+    audio_path: Optional[Path] = None
+    fallback_count: int = 0
+    total_segments: int = 0
+    warnings: list[str] = field(default_factory=list)
+    error: Optional[str] = None
+    error_code: Optional[str] = None  # auth | upstream | config | internal
+    created_at: float = field(default_factory=time.monotonic)
+    finished_at: Optional[float] = None
+    task: Optional[asyncio.Task] = None  # strong ref — anti-GC
+    cleanup_task: Optional[asyncio.Task] = None
+
+
+# module-level registry: ``{job_id: TTSJobState}``. Single-process only.
+_TTS_JOBS: dict[str, TTSJobState] = {}
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path`` atomically (tempfile + ``os.replace``).
+
+    Same POSIX-atomic pattern as :func:`_atomic_write_env` so a crash mid-write
+    never leaves a half-written ``.tts.wav`` that the download route would
+    then stream to the client.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+async def _run_tts_job(job_id: str, transcript: dict) -> None:
+    """Background synthesis + mix for one job; updates ``_TTS_JOBS[job_id]``.
+
+    Error mapping (consumed by the poll endpoint / front-end):
+
+    * :class:`MimoAuthError` / 401 → ``error_code=auth``
+    * :class:`MimoRequestError` / :class:`MimoResponseError` → ``upstream``
+    * :class:`MimoConfigError` (missing key) → ``config``
+    * anything else → ``internal``
+
+    Never raises — failures are recorded on the job state so the poll endpoint
+    can report them.
+    """
+    state = _TTS_JOBS.get(job_id)
+    if state is None:  # pragma: noCover - defensive (evicted mid-flight)
+        return
+    try:
+        wav, report = await synthesize_session(transcript)
+        out_path = TRANSCRIPTS_DIR / f"{state.session_id}.tts.wav"
+        _atomic_write_bytes(out_path, wav)
+
+        warnings: list[str] = []
+        if report.total_segments > 0:
+            ratio = report.fallback_count / report.total_segments
+            if ratio > HIGH_SILENCE_RATIO:
+                warnings.append("high_silence_ratio")
+
+        state.audio_path = out_path
+        state.fallback_count = report.fallback_count
+        state.total_segments = report.total_segments
+        state.warnings = warnings
+        state.status = "done"
+        logger.info(
+            "tts job done: job=%s session=%s segments=%d fallback=%d",
+            job_id,
+            state.session_id,
+            report.total_segments,
+            report.fallback_count,
+        )
+    except MimoAuthError as exc:
+        state.status = "failed"
+        state.error_code = "auth"
+        state.error = "MiMo auth failed"
+        logger.warning("tts job auth failure: job=%s: %s", job_id, exc)
+    except (MimoRequestError, MimoResponseError) as exc:
+        state.status = "failed"
+        state.error_code = "upstream"
+        state.error = "MiMo upstream error"
+        logger.warning("tts job upstream failure: job=%s: %s", job_id, exc)
+    except MimoConfigError as exc:
+        state.status = "failed"
+        state.error_code = "config"
+        state.error = str(exc)
+        logger.error("tts job config failure: job=%s: %s", job_id, exc)
+    except Exception as exc:
+        state.status = "failed"
+        state.error_code = "internal"
+        state.error = str(exc)
+        logger.exception("tts job internal failure: job=%s", job_id)
+    finally:
+        state.finished_at = time.monotonic()
+        # Evict after TTL so a long-running instance doesn't leak finished jobs.
+        state.cleanup_task = asyncio.create_task(
+            _tts_job_cleanup_later(job_id, TTS_JOB_TTL_SECONDS),
+            name=f"tts_cleanup[{job_id}]",
+        )
+
+
+async def _tts_job_cleanup_later(job_id: str, ttl: float) -> None:
+    """Evict a finished job from ``_TTS_JOBS`` after ``ttl`` seconds.
+
+    Gives the front-end a window to poll the final status before the entry is
+    dropped. Cancelled implicitly when the process exits.
+    """
+    try:
+        await asyncio.sleep(ttl)
+    except asyncio.CancelledError:
+        return
+    _TTS_JOBS.pop(job_id, None)
+
+
+@app.post("/api/tts/{session_id}", status_code=202)
+async def start_tts(session_id: str) -> dict:
+    """Kick off a background TTS job for ``session_id``; return ``{job_id}``.
+
+    * 400 — invalid ``session_id`` (fails the whitelist).
+    * 404 — no production transcript on disk.
+    * 202 — job accepted; poll ``GET /api/tts/jobs/{job_id}``.
+    """
+    if not _SESSION_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    transcript_path = TRANSCRIPTS_DIR / f"{session_id}.json"
+    if not transcript_path.is_file():
+        raise HTTPException(status_code=404, detail="transcript not found")
+    try:
+        with transcript_path.open("r", encoding="utf-8") as f:
+            transcript = json.load(f)
+    except json.JSONDecodeError as exc:
+        logger.error("corrupt transcript at %s: %s", transcript_path, exc)
+        raise HTTPException(status_code=500, detail="corrupt transcript") from exc
+
+    import uuid as _uuid
+
+    job_id = _uuid.uuid4().hex
+    state = TTSJobState(job_id=job_id, session_id=session_id)
+    _TTS_JOBS[job_id] = state
+    task = asyncio.create_task(
+        _run_tts_job(job_id, transcript),
+        name=f"tts[{job_id}]",
+    )
+    # Hold a strong reference so asyncio doesn't GC the task mid-flight.
+    state.task = task
+    logger.info(
+        "tts job accepted: job=%s session=%s",
+        job_id,
+        session_id,
+        extra={"event": LOG_EVENT_SESSION_LIFECYCLE, "session_id": session_id},
+    )
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.get("/api/tts/jobs/{job_id}")
+async def get_tts_job(job_id: str) -> dict:
+    """Poll a TTS job.
+
+    * pending → ``{"status": "pending"}``
+    * done → ``{"status": "done", "audio_url": ..., "fallback_count": ...,
+      "total_segments": ..., "warnings": [...]}``
+    * failed → ``{"status": "failed", "error": ..., "error_code": ...}``
+    * unknown / evicted job_id → 404.
+    """
+    state = _TTS_JOBS.get(job_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="tts job not found")
+    resp: dict = {
+        "job_id": job_id,
+        "status": state.status,
+        "session_id": state.session_id,
+    }
+    if state.status == "done":
+        resp["audio_url"] = f"/api/tts/{state.session_id}/download"
+        resp["fallback_count"] = state.fallback_count
+        resp["total_segments"] = state.total_segments
+        resp["warnings"] = list(state.warnings)
+    elif state.status == "failed":
+        resp["error"] = state.error
+        resp["error_code"] = state.error_code
+    return resp
+
+
+@app.get("/api/tts/{session_id}/download")
+async def download_tts(session_id: str) -> FileResponse:
+    """Stream the synthesized wav for ``session_id``.
+
+    * 400 — invalid ``session_id``.
+    * 404 — no rendered wav on disk yet (job not done, or never run).
+    """
+    if not _SESSION_ID_RE.match(session_id):
+        raise HTTPException(status_code=400, detail="invalid session_id")
+    path = TRANSCRIPTS_DIR / f"{session_id}.tts.wav"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="tts audio not found")
+    return FileResponse(
+        str(path),
+        media_type="audio/wav",
+        filename=f"{session_id}.tts.wav",
+    )
 
 
 # ---------------------------------------------------------------------------

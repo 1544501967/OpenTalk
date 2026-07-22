@@ -32,6 +32,11 @@ var DEFAULT_CONFIG = {
 // slider drags.
 var UPDATE_CONFIG_DEBOUNCE_MS = 300
 
+// TTS async-job polling interval (plan §12 R2). The synthesize POST returns
+// a job_id immediately; the client polls GET /api/tts/jobs/{job_id} on this
+// cadence until status is "done" or "failed".
+var TTS_POLL_INTERVAL_MS = 2000
+
 function cloneConfig(cfg) {
   return {
     interrupt_frequency: cfg.interrupt_frequency,
@@ -105,6 +110,44 @@ export default function App() {
   var templates = _useStateTemplates[0]
   var setTemplates = _useStateTemplates[1]
 
+  // TTS synthesis state (plan §12 R2 async job). Lifecycle:
+  //   idle → synthesizing (POST accepted, polling) → done | failed
+  var _useStateTts = useState('idle')
+  var ttsState = _useStateTts[0]
+  var setTtsState = _useStateTts[1]
+
+  var _useStateTtsError = useState(null)
+  var ttsError = _useStateTtsError[0]
+  var setTtsError = _useStateTtsError[1]
+
+  var _useStateTtsWarnings = useState([])
+  var ttsWarnings = _useStateTtsWarnings[0]
+  var setTtsWarnings = _useStateTtsWarnings[1]
+
+  var _useStateTtsAudio = useState(null)
+  var ttsAudioUrl = _useStateTtsAudio[0]
+  var setTtsAudioUrl = _useStateTtsAudio[1]
+
+  // Polling timer + a generation counter used to invalidate in-flight
+  // requests when a new synthesis or a reset supersedes the previous one.
+  var ttsTimerRef = useRef(null)
+  var ttsGenRef = useRef(0)
+  var ttsDownloadRef = useRef(null)
+
+  // Reset all TTS UI state and cancel any pending poll. Used when a new
+  // session starts or the transcript area is cleared.
+  var resetTts = function () {
+    if (ttsTimerRef.current) {
+      clearTimeout(ttsTimerRef.current)
+      ttsTimerRef.current = null
+    }
+    ttsGenRef.current = ttsGenRef.current + 1
+    setTtsState('idle')
+    setTtsError(null)
+    setTtsWarnings([])
+    setTtsAudioUrl(null)
+  }
+
   useEffect(function () {
     var cancelled = false
     fetchTemplatesImpl()
@@ -175,6 +218,7 @@ export default function App() {
       // Topic is required; refuse to start without one.
       return
     }
+    resetTts()
     reset()
     connect({
       type: 'start_session',
@@ -192,6 +236,7 @@ export default function App() {
   var handleReset = function () {
     close()
     reset()
+    resetTts()
   }
 
   // P2.2: ConfigPanel change handler. Behavior depends on session state:
@@ -237,8 +282,92 @@ export default function App() {
     }
   }, [])
 
+  // TTS download trigger: once the job resolves with an audio_url, click the
+  // hidden anchor to prompt the browser download. Runs after the anchor is
+  // committed so the ref is attached.
+  useEffect(function () {
+    if (ttsAudioUrl && ttsDownloadRef.current) {
+      ttsDownloadRef.current.click()
+    }
+  }, [ttsAudioUrl])
+
+  // Cancel any in-flight TTS poll when the component unmounts.
+  useEffect(function () {
+    return function () {
+      if (ttsTimerRef.current) {
+        clearTimeout(ttsTimerRef.current)
+        ttsTimerRef.current = null
+      }
+    }
+  }, [])
+
+  // Poll GET /api/tts/jobs/{job_id} until the job is done or failed. `gen`
+  // invalidates stale responses if a newer synthesis / reset supersedes it.
+  var ttsPollOnce = function (jobId, gen) {
+    fetch('/api/tts/jobs/' + jobId)
+      .then(function (res) {
+        if (!res.ok) throw new Error('GET /api/tts/jobs failed: ' + res.status)
+        return res.json()
+      })
+      .then(function (data) {
+        if (gen !== ttsGenRef.current) return
+        var status = data && data.status
+        if (status === 'done') {
+          ttsTimerRef.current = null
+          setTtsWarnings(Array.isArray(data.warnings) ? data.warnings : [])
+          setTtsError(null)
+          setTtsAudioUrl(data.audio_url || null)
+          setTtsState('done')
+        } else if (status === 'failed') {
+          ttsTimerRef.current = null
+          setTtsError('语音合成失败，请稍后重试')
+          setTtsState('failed')
+        } else {
+          // pending → schedule the next poll
+          ttsTimerRef.current = setTimeout(function () {
+            ttsPollOnce(jobId, gen)
+          }, TTS_POLL_INTERVAL_MS)
+        }
+      })
+      .catch(function (err) {
+        if (gen !== ttsGenRef.current) return
+        ttsTimerRef.current = null
+        setTtsState('failed')
+        setTtsError(err && err.message ? err.message : '轮询合成状态失败')
+      })
+  }
+
+  // Kick off synthesis: POST the session, then poll the returned job.
+  var handleSynthesize = function () {
+    var sid = sessionEnded && sessionEnded.session_id
+    if (!sid || ttsState === 'synthesizing') return
+    // resetTts cancels any prior poll and bumps the generation counter; the
+    // captured gen then invalidates stale responses from this run onward.
+    resetTts()
+    var gen = ttsGenRef.current
+    setTtsState('synthesizing')
+    fetch('/api/tts/' + sid, { method: 'POST' })
+      .then(function (res) {
+        if (!res.ok) throw new Error('POST /api/tts failed: ' + res.status)
+        return res.json()
+      })
+      .then(function (data) {
+        if (gen !== ttsGenRef.current) return
+        var jobId = data && data.job_id
+        if (!jobId) throw new Error('未返回 job_id')
+        ttsPollOnce(jobId, gen)
+      })
+      .catch(function (err) {
+        if (gen !== ttsGenRef.current) return
+        setTtsState('failed')
+        setTtsError(err && err.message ? err.message : '提交语音合成失败')
+      })
+  }
+
   var canStart = !isRunning && !sessionEnded && topic.trim().length > 0
   var transcriptUrl = sessionEnded ? sessionEnded.transcript_url : null
+  var ttsSynthesizing = ttsState === 'synthesizing'
+  var ttsShowSilenceWarning = ttsWarnings.indexOf('high_silence_ratio') !== -1
 
   return React.createElement(
     'div',
@@ -363,6 +492,73 @@ export default function App() {
             { href: transcriptUrl, target: '_blank', rel: 'noreferrer', 'data-testid': 'transcript-link' },
             '下载 transcript JSON',
           ),
+        )
+      : null,
+
+    // TTS synthesis (plan §12 R2 async job): shown only after the session
+    // ends. POST → job_id → poll until done → hidden anchor downloads wav.
+    sessionEnded
+      ? React.createElement(
+          'div',
+          {
+            style: {
+              margin: '0.5rem 0',
+              padding: '8px 10px',
+              background: '#fff8c5',
+              borderRadius: 4,
+              display: 'flex',
+              gap: '0.75rem',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+            },
+            'data-testid': 'tts-section',
+          },
+          React.createElement(
+            'button',
+            {
+              onClick: handleSynthesize,
+              disabled: ttsSynthesizing,
+              style: buttonStyle('#8250df', ttsSynthesizing),
+              'data-testid': 'tts-button',
+            },
+            ttsSynthesizing ? '合成中…' : '合成语音',
+          ),
+          ttsState === 'failed' && ttsError
+            ? React.createElement(
+                'span',
+                { style: { color: '#cf222e', fontSize: 13 }, 'data-testid': 'tts-error' },
+                ttsError,
+              )
+            : null,
+          ttsAudioUrl
+            ? React.createElement('a', {
+                ref: ttsDownloadRef,
+                href: ttsAudioUrl,
+                download: 'opentalk-tts.wav',
+                style: { display: 'none' },
+                'data-testid': 'tts-download-link',
+              })
+            : null,
+        )
+      : null,
+
+    // Silence-ratio warning banner: the backend sets warnings to
+    // ["high_silence_ratio"] when too many segments fell back to silence.
+    ttsShowSilenceWarning
+      ? React.createElement(
+          'div',
+          {
+            style: {
+              margin: '0.5rem 0',
+              padding: '8px 10px',
+              background: '#ffebe9',
+              borderRadius: 4,
+              color: '#82071e',
+              fontSize: 13,
+            },
+            'data-testid': 'tts-warnings-banner',
+          },
+          '部分句段合成失败，音质可能下降',
         )
       : null,
 
