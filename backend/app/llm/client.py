@@ -1,23 +1,30 @@
-"""OpenAI-compatible LLM streaming client.
+"""Anthropic-protocol LLM streaming client.
 
-This module wraps ``openai.AsyncOpenAI`` behind a small injectable surface so
-that callers (``app.agents.agent``) and tests do not have to depend on the SDK
-directly:
+Wraps ``anthropic.AsyncAnthropic`` behind a small injectable surface so that
+callers (``app.agents.agent``) and tests do not depend on the SDK directly:
 
 * ``get_client()`` — process-wide singleton accessor, lazily built from env.
 * ``set_client_factory(...)`` — test/diagnostic hook to inject a mock.
-* ``stream_chat(...)`` — async generator of text deltas.
+* ``reset_client_cache()`` — clear the cached singleton (provider-config API).
+* ``stream_chat(model, messages, temperature)`` — async generator of text deltas.
 
-Plan reference: §4.1 (llm 模块职责), §5 P1.2.
+``stream_chat`` accepts **OpenAI-style** messages (system / user / assistant
+dicts, as built by ``Agent._build_messages``) and converts them to Anthropic's
+format (system as a top-level param + user-first alternating messages). This
+keeps callers SDK-agnostic.
+
+Plan reference: §4.1 (llm 模块职责), §5 P1.2. Uses the Anthropic protocol so
+the GLM ``/api/anthropic`` endpoint (and models like ``glm-5.2`` that have
+credit on that endpoint) work directly.
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from typing import Any, AsyncIterator, Callable, Iterable, Optional, Protocol
+from typing import Any, AsyncIterator, Callable, Iterable, Optional
 
-from openai import AsyncOpenAI
+from anthropic import AsyncAnthropic
 
 logger = logging.getLogger("opentalk.llm")
 
@@ -30,43 +37,26 @@ class LLMError(RuntimeError):
     """
 
 
-# A "client" only needs to expose the same ``chat.completions.create`` coroutine
-# surface that ``openai.AsyncOpenAI`` does. Tests can pass any stub satisfying
-# this protocol.
-class _ChatCompletionsLike(Protocol):
-    async def create(  # noqa: D401 - protocol signature
-        self,
-        *,
-        model: str,
-        messages: Iterable[dict[str, str]],
-        temperature: float,
-        stream: bool,
-    ) -> Any: ...
+# Factory callable: takes kwargs (api_key, base_url) and returns an
+# AsyncAnthropic-like client. Tests inject a mock via ``set_client_factory``.
+ClientFactory = Callable[..., Any]
 
-
-class _ClientLike(Protocol):
-    chat: _ChatCompletionsLike
-
-
-# Factory callable: takes (api_key, base_url) and returns a client-like object.
-ClientFactory = Callable[..., _ClientLike]
-
-
-_DEFAULT_FACTORY: ClientFactory = AsyncOpenAI
+_DEFAULT_FACTORY: ClientFactory = AsyncAnthropic
 
 # Module-level override point; tests call ``set_client_factory`` to inject a
-# mock. ``None`` means "use the default ``AsyncOpenAI`` constructor".
+# mock. ``None`` means "use the default ``AsyncAnthropic`` constructor".
 _factory_override: Optional[ClientFactory] = None
 
-# Cached singleton; reset whenever the factory override changes.
-_cached_client: Optional[_ClientLike] = None
+# Cached singleton; reset whenever the factory override changes or the provider
+# config is rewritten.
+_cached_client: Optional[Any] = None
 
 
 def set_client_factory(factory: Optional[ClientFactory]) -> None:
     """Install a client factory override (used by tests).
 
-    Passing ``None`` restores the default ``AsyncOpenAI`` factory and clears the
-    cached singleton so that subsequent ``get_client()`` calls rebuild it.
+    Passing ``None`` restores the default ``AsyncAnthropic`` factory and clears
+    the cached singleton so subsequent ``get_client()`` calls rebuild it.
     """
     global _factory_override, _cached_client
     _factory_override = factory
@@ -78,8 +68,7 @@ def reset_client_cache() -> None:
 
     Used by the provider-config REST handler (``POST /api/provider``) after it
     rewrites ``OPENAI_API_KEY`` / ``OPENAI_BASE_URL`` in ``.env`` and reloads
-    ``os.environ``. Without this, ``get_client()`` would keep handing out the
-    pre-update singleton built from the old credentials.
+    ``os.environ``.
     """
     global _cached_client
     _cached_client = None
@@ -88,21 +77,22 @@ def reset_client_cache() -> None:
 def _resolve_env() -> tuple[Optional[str], Optional[str]]:
     """Read API key / base URL from the environment on demand.
 
-    Tests that monkeypatch ``os.environ`` therefore take effect even after the
-    module is imported.
+    Prefers ``OPENAI_API_KEY`` (the project's canonical env var, shared with
+    the provider-config UI); falls back to ``ANTHROPIC_API_KEY`` for native
+    Anthropic deployments.
     """
-    api_key = os.environ.get("OPENAI_API_KEY") or None
+    api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or None
     base_url = os.environ.get("OPENAI_BASE_URL") or None
     return api_key, base_url
 
 
-def get_client() -> _ClientLike:
-    """Return a process-wide singleton OpenAI-compatible client.
+def get_client() -> Any:
+    """Return a process-wide singleton Anthropic client.
 
-    Reads ``OPENAI_API_KEY`` and ``OPENAI_BASE_URL`` from the environment on
-    first access (so tests can ``monkeypatch.setenv`` lazily). When
-    ``OPENAI_BASE_URL`` is set we forward it verbatim — this is the Ollama /
-    vLLM / Azure-SDK compatible escape hatch (plan §5 P1.2).
+    Reads ``OPENAI_API_KEY`` (or ``ANTHROPIC_API_KEY``) and ``OPENAI_BASE_URL``
+    from the environment on first access (so tests can ``monkeypatch.setenv``
+    lazily). ``OPENAI_BASE_URL`` is forwarded verbatim — this is how the GLM
+    ``/api/anthropic`` endpoint (or any Anthropic-compatible gateway) is wired.
     """
     global _cached_client
     if _cached_client is not None:
@@ -111,8 +101,6 @@ def get_client() -> _ClientLike:
     api_key, base_url = _resolve_env()
     factory = _factory_override or _DEFAULT_FACTORY
 
-    # ``AsyncOpenAI`` accepts base_url=None gracefully (uses default); other
-    # factories might not, so we prune kwargs.
     kwargs: dict[str, Any] = {}
     if api_key is not None:
         kwargs["api_key"] = api_key
@@ -121,12 +109,40 @@ def get_client() -> _ClientLike:
 
     try:
         _cached_client = factory(**kwargs)
-    except Exception as exc:  # pragma: no cover - defensive
-        # Re-raise with a clearer message; SDK constructor rarely fails but when
-        # it does the default error is opaque (e.g. pydantic validation).
-        raise LLMError(f"failed to construct OpenAI client: {exc}") from exc
+    except Exception as exc:  # pragma: noCover - defensive
+        raise LLMError(f"failed to construct Anthropic client: {exc}") from exc
 
     return _cached_client
+
+
+def _to_anthropic(
+    messages: Iterable[dict[str, str]],
+) -> tuple[str, list[dict[str, str]]]:
+    """Convert OpenAI-style messages to Anthropic's (system, messages) shape.
+
+    Anthropic requires the first message to be ``user`` and user/assistant to
+    alternate. We:
+
+    1. Merge every ``system`` row into one top-level system string (Anthropic
+       takes system out-of-band, not as a message).
+    2. Keep ``user`` / ``assistant`` rows in order.
+    3. If the first kept row is ``assistant`` (this agent spoke first, so its
+       own prior turn leads the history), prepend a short ``user`` turn so the
+       request is well-formed.
+    """
+    system_parts: list[str] = []
+    out: list[dict[str, str]] = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content", "")
+        if role == "system":
+            if content:
+                system_parts.append(content)
+        elif role in ("user", "assistant"):
+            out.append({"role": role, "content": content})
+    if out and out[0]["role"] == "assistant":
+        out.insert(0, {"role": "user", "content": "(接着对方刚才的话，继续这场对话)"})
+    return "\n\n".join(system_parts), out
 
 
 async def stream_chat(
@@ -134,96 +150,63 @@ async def stream_chat(
     messages: Iterable[dict[str, str]],
     temperature: float = 0.7,
     *,
-    client: Optional[_ClientLike] = None,
+    client: Optional[Any] = None,
+    max_tokens: int = 1024,
 ) -> AsyncIterator[str]:
-    """Stream chat completions as text deltas.
+    """Stream chat completions as text deltas via the Anthropic messages API.
 
     Parameters
     ----------
     model:
-        Model identifier (e.g. ``gpt-4.1-mini``).
+        Model identifier (e.g. ``glm-5.2``).
     messages:
-        OpenAI chat messages list (system / user / assistant dicts).
+        OpenAI-style chat messages (system / user / assistant dicts); converted
+        to Anthropic format internally by :func:`_to_anthropic`.
     temperature:
         Sampling temperature, forwarded verbatim.
     client:
-        Optional pre-built client. If omitted, ``get_client()`` is used. This
+        Optional pre-built client. If omitted, ``get_client()`` is used — this
         is the primary injection point for unit tests.
+    max_tokens:
+        Anthropic requires an explicit cap; 1024 is enough for one agent turn
+        (sentence-stream splits it into segments).
 
     Yields
     ------
     str
-        Each non-empty ``delta.content`` chunk from the streaming response.
+        Each non-empty text delta from the streaming response.
 
     Raises
     ------
     LLMError
         If the underlying call raises (timeout, auth, connection, etc.) so the
-        Dispatcher has a single exception type to handle.
+        Dispatcher has a single exception type to handle. Consumer-side
+        ``aclose()`` cleanly aborts the in-flight HTTP stream via the
+        ``async with`` context manager (cancellation contract, plan P1.3.1).
     """
     used_client = client if client is not None else get_client()
+    if not isinstance(messages, list):
+        messages = list(messages)
+    system, msgs = _to_anthropic(messages)
 
     logger.debug(
         "stream_chat start: model=%s temperature=%.2f msgs=%d",
         model,
         temperature,
-        len(list(messages)) if isinstance(messages, list) else -1,
+        len(msgs),
     )
-    # ``openai`` SDK consumes any iterable for ``messages``; but if it is a
-    # generator we just exhausted it for logging — so re-read from the original
-    # variable. The SDK calls list() internally; passing a fresh list is safest.
-    if not isinstance(messages, list):
-        messages = list(messages)
 
     try:
-        stream = await used_client.chat.completions.create(
+        async with used_client.messages.stream(
             model=model,
-            messages=messages,
+            system=system,
+            messages=msgs,
+            max_tokens=max_tokens,
             temperature=temperature,
-            stream=True,
-        )
+        ) as stream:
+            async for text in stream.text_stream:
+                if text:
+                    yield text
     except Exception as exc:
-        logger.warning("stream_chat create failed: %s", exc)
-        raise LLMError(f"LLM stream create failed: {exc}") from exc
-
-    # Track whether the iteration body already raised; the finally block uses
-    # this to decide whether a close-side failure should propagate (clean path)
-    # or be suppressed so it does not mask the original ``LLMError``.
-    stream_iter_error = False
-    try:
-        async for chunk in stream:
-            # ``chunk`` is ``ChatCompletionChunk``; delta.content may be None
-            # (e.g. role-only first chunk, tool-call chunks). Skip empties.
-            try:
-                delta = chunk.choices[0].delta.content
-            except (AttributeError, IndexError, TypeError) as exc:
-                logger.debug("skipping malformed chunk: %s", exc)
-                continue
-            if delta:
-                yield delta
-    except Exception as exc:
-        stream_iter_error = True
-        logger.warning("stream_chat iterate failed: %s", exc)
-        raise LLMError(f"LLM stream interrupted: {exc}") from exc
-    finally:
-        # Release the underlying HTTP / SDK stream resource regardless of how
-        # we got here: normal StopAsyncIteration, consumer-side ``aclose``
-        # (which surfaces here as ``GeneratorExit``), or an iteration error.
-        # The OpenAI SDK exposes ``aclose`` on ``AsyncStream`` (also usable as
-        # an ``async with`` context manager); test doubles may expose either
-        # ``close`` or ``aclose`` — be defensive. Avoid ``return`` here so we
-        # don't swallow an in-flight exception or ``GeneratorExit``.
-        close = getattr(stream, "aclose", None) or getattr(stream, "close", None)
-        if close is None:
-            pass  # nothing to release
-        else:
-            try:
-                await close()
-            except Exception as exc:
-                if stream_iter_error:
-                    # Don't mask the in-flight ``LLMError``; log for observability.
-                    logger.warning("stream close failed (suppressed): %s", exc)
-                else:
-                    # Clean path — surface close failures so the Dispatcher can
-                    # map them to ``internal_error`` (plan P1.3.1).
-                    raise LLMError(f"LLM stream close failed: {exc}") from exc
+        logger.warning("stream_chat failed: %s", exc)
+        raise LLMError(f"Anthropic stream failed: {exc}") from exc

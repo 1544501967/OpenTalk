@@ -1,82 +1,116 @@
-"""Tests for ``app.llm.client``.
+"""Tests for ``app.llm.client`` (Anthropic protocol).
 
-The real LLM is never called. We feed ``stream_chat`` an in-memory fake client
-that mimics the ``openai.AsyncOpenAI`` streaming surface (``chat.completions.
-create(..., stream=True)`` -> async iterator of chunks with ``choices[0].delta.
-content``) and assert that the wrapper:
+The real LLM is never called. ``stream_chat`` is fed an in-memory fake client
+that mimics the anthropic streaming surface (``client.messages.stream(...)``
+returns an async context manager whose ``stream.text_stream`` is an async
+iterator of ``str`` deltas). We assert the wrapper:
 
 * yields non-empty deltas in order and drops empty/None ones,
-* forwards ``model`` / ``messages`` / ``temperature`` / ``stream=True`` to the
-  underlying client,
-* wraps any create-side or iteration-side exception in :class:`LLMError`,
+* converts OpenAI-style messages to Anthropic shape (system top-level, user-first),
+* forwards ``model`` / ``system`` / ``messages`` / ``temperature`` / ``max_tokens``,
+* wraps any enter- or iteration-side exception in :class:`LLMError`,
 * reads ``OPENAI_API_KEY`` / ``OPENAI_BASE_URL`` from the environment on
   ``get_client()`` and supports a factory override for test injection.
 """
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Iterable, List, Optional
-from unittest.mock import MagicMock
 
 import pytest
 
-from app.llm import client as llm_client
 from app.llm.client import LLMError, get_client, set_client_factory, stream_chat
 
 
 # ---------------------------------------------------------------------------
-# Fakes that mimic the openai streaming surface
+# Fakes that mimic the anthropic streaming surface
 # ---------------------------------------------------------------------------
 
-class _FakeChunk(SimpleNamespace):
-    """One streaming chunk: ``chunk.choices[0].delta.content``."""
 
-    @classmethod
-    def of(cls, content: Optional[str]) -> "_FakeChunk":
-        return cls(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+class _FakeTextStream:
+    """Async iterator of ``str`` deltas (mimics ``stream.text_stream``).
 
+    Set ``error_at``/``error`` to raise ``error`` once the iteration index
+    reaches ``error_at`` (used to exercise mid-stream failures).
+    """
 
-class _FakeStream:
-    """Async iterator over a list of contents; raises if ``error`` is set."""
-
-    def __init__(self, contents: Iterable[Optional[str]]) -> None:
-        self._contents = list(contents)
+    def __init__(self, items: Iterable[Optional[str]]) -> None:
+        self._items = list(items)
         self._i = 0
+        self.error_at: Optional[int] = None
+        self.error: Optional[BaseException] = None
 
-    def __aiter__(self) -> "_FakeStream":
+    def __aiter__(self) -> "_FakeTextStream":
         return self
 
-    async def __anext__(self) -> _FakeChunk:
-        if self._i < len(self._contents):
-            c = self._contents[self._i]
+    async def __anext__(self) -> str:
+        if self.error_at is not None and self._i >= self.error_at and self.error is not None:
+            exc = self.error
+            self.error = None  # one-shot
+            raise exc
+        if self._i < len(self._items):
+            v = self._items[self._i]
             self._i += 1
-            return _FakeChunk.of(c)
+            return v or ""
         raise StopAsyncIteration
 
 
-class _FakeCompletions:
-    """Records the kwargs passed to ``create`` and returns the prepared stream."""
+class _FakeMessageStream:
+    """The async context manager returned by ``messages.stream()``."""
 
-    def __init__(self, contents: Iterable[Optional[str]]) -> None:
-        self._contents = list(contents)
+    def __init__(
+        self,
+        items: Iterable[Optional[str]],
+        kwargs: dict,
+        enter_error: Optional[BaseException] = None,
+    ) -> None:
+        self.kwargs = kwargs
+        self._enter_error = enter_error
+        self.text_stream = _FakeTextStream(items)
+
+    async def __aenter__(self) -> "_FakeMessageStream":
+        if self._enter_error is not None:
+            raise self._enter_error
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+
+class _FakeMessages:
+    """Records kwargs passed to ``stream`` and returns the prepared stream."""
+
+    def __init__(
+        self,
+        items: Iterable[Optional[str]],
+        enter_error: Optional[BaseException] = None,
+    ) -> None:
+        self._items = list(items)
+        self._enter_error = enter_error
         self.last_kwargs: dict = {}
+        self.last_stream: Optional[_FakeMessageStream] = None
 
-    async def create(self, **kwargs):  # type: ignore[no-untyped-def]
+    def stream(self, **kwargs):  # type: ignore[no-untyped-def]
         self.last_kwargs = dict(kwargs)
-        return _FakeStream(list(self._contents))
+        self.last_stream = _FakeMessageStream(self._items, kwargs, self._enter_error)
+        return self.last_stream
 
 
 class _FakeClient:
-    """Top-level fake: exposes ``chat.completions.create`` like AsyncOpenAI."""
+    """Top-level fake: exposes ``messages.stream`` like AsyncAnthropic."""
 
-    def __init__(self, contents: Iterable[Optional[str]]) -> None:
-        self.chat = SimpleNamespace(completions=_FakeCompletions(contents))
+    def __init__(
+        self,
+        items: Iterable[Optional[str]],
+        enter_error: Optional[BaseException] = None,
+    ) -> None:
+        self.messages = _FakeMessages(items, enter_error)
 
 
 # ---------------------------------------------------------------------------
 # stream_chat behavior
 # ---------------------------------------------------------------------------
+
 
 async def test_stream_chat_yields_non_empty_deltas_in_order() -> None:
     """Non-empty deltas are yielded in order; empty / None chunks are skipped."""
@@ -84,7 +118,7 @@ async def test_stream_chat_yields_non_empty_deltas_in_order() -> None:
 
     out: List[str] = []
     async for delta in stream_chat(
-        "gpt-4.1-mini",
+        "glm-5.2",
         [{"role": "user", "content": "hi"}],
         0.5,
         client=fake,
@@ -94,23 +128,38 @@ async def test_stream_chat_yields_non_empty_deltas_in_order() -> None:
     assert out == ["Hello", " world", "!"]
 
 
-async def test_stream_chat_forwards_kwargs_to_underlying_client() -> None:
-    """``model`` / ``messages`` / ``temperature`` / ``stream=True`` are forwarded."""
+async def test_stream_chat_converts_messages_to_anthropic_system_toplevel() -> None:
+    """OpenAI ``system`` row -> anthropic top-level ``system``; user/assistant kept."""
     fake = _FakeClient(["ok"])
     msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
 
     async for _ in stream_chat("m", msgs, 0.42, client=fake):
         pass
 
-    kw = fake.chat.completions.last_kwargs
+    kw = fake.messages.last_kwargs
     assert kw["model"] == "m"
-    assert kw["messages"] == msgs
     assert kw["temperature"] == 0.42
-    assert kw["stream"] is True
+    assert kw["system"] == "s"
+    assert kw["messages"] == [{"role": "user", "content": "u"}]
+    assert kw["max_tokens"] == 1024
+
+
+async def test_stream_chat_prepends_user_when_assistant_first() -> None:
+    """anthropic requires user-first; assistant-leading history gets a user prefix."""
+    fake = _FakeClient(["ok"])
+    msgs = [{"role": "assistant", "content": "我之前说过的"}]
+
+    async for _ in stream_chat("m", msgs, 0.1, client=fake):
+        pass
+
+    out_msgs = fake.messages.last_kwargs["messages"]
+    assert out_msgs[0]["role"] == "user"
+    assert out_msgs[-1] == {"role": "assistant", "content": "我之前说过的"}
+    assert len(out_msgs) == 2
 
 
 async def test_stream_chat_accepts_non_list_messages_iterable() -> None:
-    """``messages`` may be a generator or tuple; ``stream_chat`` must materialize it."""
+    """``messages`` may be a generator or tuple; ``stream_chat`` materializes it."""
     fake = _FakeClient(["x"])
 
     def gen() -> Iterable[dict]:
@@ -119,88 +168,48 @@ async def test_stream_chat_accepts_non_list_messages_iterable() -> None:
     async for _ in stream_chat("m", gen(), 0.1, client=fake):
         pass
 
-    kw = fake.chat.completions.last_kwargs
-    # The wrapper passes a fresh list to the SDK; verify content survived.
-    assert kw["messages"] == [{"role": "user", "content": "hi"}]
+    assert fake.messages.last_kwargs["messages"] == [{"role": "user", "content": "hi"}]
 
 
-async def test_stream_chat_wraps_create_failure_as_llm_error() -> None:
-    """Any exception from ``chat.completions.create`` surfaces as :class:`LLMError`."""
-    class _BoomCompletions:
-        async def create(self, **kwargs):  # type: ignore[no-untyped-def]
-            raise RuntimeError("connection refused")
-
-    bad = SimpleNamespace(chat=SimpleNamespace(completions=_BoomCompletions()))
+async def test_stream_chat_wraps_stream_enter_failure_as_llm_error() -> None:
+    """Any exception from ``messages.stream`` enter surfaces as :class:`LLMError`."""
+    bad = _FakeClient([], enter_error=RuntimeError("connection refused"))
 
     with pytest.raises(LLMError) as ei:
-        async for _ in stream_chat("m", [], 0.5, client=bad):
+        async for _ in stream_chat("m", [{"role": "user", "content": "x"}], 0.5, client=bad):
             pass
     assert "connection refused" in str(ei.value)
 
 
 async def test_stream_chat_wraps_iteration_failure_as_llm_error() -> None:
     """An exception raised mid-iteration surfaces as :class:`LLMError`."""
-    class _BoomStream:
-        def __aiter__(self) -> "_BoomStream":
-            return self
+    fake = _FakeClient(["good", "boom"])
+    # Configure the stream to raise on the 2nd delta (after yielding "good").
+    # We patch the stream right after enter by hooking the fake's stream build.
 
-        async def __anext__(self):
-            raise RuntimeError("server closed stream")
+    class _DelayedErrorMessages(_FakeMessages):
+        def stream(self, **kwargs):  # type: ignore[no-untyped-def]
+            self.last_kwargs = dict(kwargs)
+            s = _FakeMessageStream(["good", "boom"], kwargs)
+            s.text_stream.error_at = 1
+            s.text_stream.error = RuntimeError("server closed stream")
+            self.last_stream = s
+            return s
 
-    class _BoomCompletions:
-        async def create(self, **kwargs):  # type: ignore[no-untyped-def]
-            return _BoomStream()
-
-    bad = SimpleNamespace(chat=SimpleNamespace(completions=_BoomCompletions()))
-
-    with pytest.raises(LLMError) as ei:
-        async for _ in stream_chat("m", [], 0.5, client=bad):
-            pass
-    assert "interrupted" in str(ei.value)
-
-
-async def test_stream_chat_skips_malformed_chunks() -> None:
-    """Chunks without ``choices[0].delta.content`` are silently skipped."""
-    class _WeirdChunk(SimpleNamespace):
-        pass
-
-    class _MixedStream:
-        def __init__(self) -> None:
-            self._items = [
-                _FakeChunk.of("good"),
-                _WeirdChunk(choices=[]),  # empty choices list -> IndexError
-                _WeirdChunk(),            # no choices attr -> AttributeError
-                _FakeChunk.of("tail"),
-            ]
-            self._i = 0
-
-        def __aiter__(self) -> "_MixedStream":
-            return self
-
-        async def __anext__(self):
-            if self._i >= len(self._items):
-                raise StopAsyncIteration
-            item = self._items[self._i]
-            self._i += 1
-            return item
-
-    class _WeirdCompletions:
-        async def create(self, **kwargs):  # type: ignore[no-untyped-def]
-            return _MixedStream()
-
-    weird = SimpleNamespace(chat=SimpleNamespace(completions=_WeirdCompletions()))
+    bad = type("C", (), {"messages": _DelayedErrorMessages(["good", "boom"])})()
 
     out: List[str] = []
-    async for delta in stream_chat("m", [], 0.5, client=weird):
-        out.append(delta)
-
-    # Only the well-formed deltas make it through.
-    assert out == ["good", "tail"]
+    with pytest.raises(LLMError) as ei:
+        async for d in stream_chat("m", [{"role": "user", "content": "x"}], 0.5, client=bad):
+            out.append(d)
+    assert out == ["good"]  # first delta made it through before the failure
+    assert "stream failed" in str(ei.value).lower() or "closed" in str(ei.value)
 
 
 # ---------------------------------------------------------------------------
 # get_client / set_client_factory
 # ---------------------------------------------------------------------------
+
 
 def _reset_client_state() -> None:
     """Clear the cached singleton and factory override; used between tests."""
@@ -215,18 +224,17 @@ async def test_get_client_reads_env_for_api_key_and_base_url(monkeypatch: pytest
 
         def factory(**kwargs):  # type: ignore[no-untyped-def]
             captured.update(kwargs)
-            return MagicMock(name="fake-async-openai-client")
+            return object()
 
         set_client_factory(factory)
 
         monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
-        monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://open.bigmodel.cn/api/anthropic")
 
-        # ``get_client`` is sync — call directly.
         get_client()
 
         assert captured["api_key"] == "test-key-123"
-        assert captured["base_url"] == "http://localhost:11434/v1"
+        assert captured["base_url"] == "https://open.bigmodel.cn/api/anthropic"
     finally:
         _reset_client_state()
 
@@ -251,8 +259,7 @@ async def test_get_client_caches_singleton(monkeypatch: pytest.MonkeyPatch) -> N
         c = get_client()
 
         assert a is b is c
-        # Factory called exactly once (lazy singleton).
-        assert len(instances) == 1
+        assert len(instances) == 1  # lazy singleton
     finally:
         _reset_client_state()
 
