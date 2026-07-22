@@ -315,7 +315,12 @@ async def test_idle_split_triggers_above_threshold() -> None:
         yield " world"
 
     got: List[Segment] = []
-    async for seg in split_into_sentences(tokens(), time_fn=clock, idle_threshold_ms=300.0):
+    # min_idle_emit=0 disables the short-buffer hold so this exercises pure
+    # idle-threshold behavior (default 6 would hold 5-char "hello" — see
+    # test_idle_min_emit_holds_short_buffer).
+    async for seg in split_into_sentences(
+        tokens(), time_fn=clock, idle_threshold_ms=300.0, min_idle_emit=0
+    ):
         got.append(seg)
 
     # Expected: idle flush emits "hello" when the second token arrives; the
@@ -350,7 +355,45 @@ async def test_idle_split_respects_custom_threshold() -> None:
         yield "bar"
 
     got: List[Segment] = []
-    async for seg in split_into_sentences(tokens(), time_fn=clock, idle_threshold_ms=50.0):
+    async for seg in split_into_sentences(
+        tokens(), time_fn=clock, idle_threshold_ms=50.0, min_idle_emit=0
+    ):
         got.append(seg)
 
     assert [s.text for s in got] == ["foo", "bar"]
+
+
+async def test_idle_min_emit_holds_short_buffer() -> None:
+    """Default min_idle_emit=6: a short buffer (< 6 chars) is NOT flushed on
+    idle — it merges with the next token. Fixes one speaker's turn fragmenting
+    into many lines (e.g. '但其实呢' + '？' + long sentence → one segment)."""
+    clock = _FakeClock(intervals_ms=[0, 500])  # 500ms gap > 300ms threshold
+
+    async def tokens() -> AsyncIterator[str]:
+        yield "但其实呢"  # 4 chars < 6 → held despite idle gap
+        yield "？"  # merges with held buffer → "但其实呢？" (one segment)
+
+    got: List[Segment] = []
+    async for seg in split_into_sentences(tokens(), time_fn=clock, idle_threshold_ms=300.0):
+        got.append(seg)
+
+    # Without min_idle_emit, "但其实呢" would flush on idle (500ms gap),
+    # then "？" would emit as its own lone-punctuation segment. With the
+    # hold, they merge into one segment.
+    assert [s.text for s in got] == ["但其实呢？"]
+
+
+async def test_idle_min_emit_flushes_long_buffer() -> None:
+    """When buffer reaches min_idle_emit (>= 6 chars), an idle gap DOES flush
+    — the hold only protects short fragments."""
+    clock = _FakeClock(intervals_ms=[0, 500])
+
+    async def tokens() -> AsyncIterator[str]:
+        yield "足够长的前缀"  # 6 chars >= 6 → flushed on idle
+        yield " 后缀。"
+
+    got: List[Segment] = []
+    async for seg in split_into_sentences(tokens(), time_fn=clock, idle_threshold_ms=300.0):
+        got.append(seg)
+
+    assert [s.text for s in got] == ["足够长的前缀", " 后缀。"]

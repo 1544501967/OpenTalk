@@ -68,6 +68,7 @@ async def split_into_sentences(
     time_fn: Callable[[], float] = time.monotonic,
     idle_threshold_ms: float = 300.0,
     max_len: int = 80,
+    min_idle_emit: int = 6,
 ) -> AsyncIterator[Segment]:
     """Segment an LLM token stream into sentence-ish :class:`Segment` yields.
 
@@ -105,9 +106,15 @@ async def split_into_sentences(
 
         # Idle fallback — evaluated *before* appending the new token so the
         # flushed segment ends at the previous token, not mid-new-token.
+        #
+        # min_idle_emit: only flush on idle if the buffer is long enough.
+        # Short buffers (e.g. "但其实呢", "自然") are held so they merge with
+        # the next token instead of becoming a standalone fragment. This keeps
+        # one speaker's turn cohesive — fewer broken lines in the UI and
+        # smoother TTS (no per-fragment synthesis of a lone "？" / "增长").
         if last_arrival is not None and buffer:
             gap_ms = (now - last_arrival) * 1000.0
-            if gap_ms > idle_threshold_ms:
+            if gap_ms > idle_threshold_ms and len(buffer) >= min_idle_emit:
                 yield Segment(text=buffer)
                 buffer = ""
         last_arrival = now

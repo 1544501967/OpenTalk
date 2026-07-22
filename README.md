@@ -18,7 +18,7 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 - 🎛 **全参数可调** —— 打断频率、候选规则、裁判温度、最大发言轮次等网页可调
 - 📦 **结构化导出** —— 带发言者/句子/打断点/时序的 JSON transcript
 - 🔊 **语音合成（TTS）** —— 一键把 transcript 合成"两人真实对话"音频：逐句调小米 MiMo TTS + pydub 重叠混音（打断抢话感）+ 9 种声音（host/guest 不同音色）+ 异步 job（前端按钮→下载 wav）
-- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**359 后端 + 50 前端测试**
+- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**361 后端 + 50 前端测试**
 
 ---
 
@@ -53,7 +53,7 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 | 前端 | React · Vite |
 | LLM | Anthropic 协议（anthropic SDK，可切智谱 GLM / 官方 Anthropic / 兼容网关）|
 | TTS | 小米 MiMo TTS（openai SDK，`mimo-v2.5-tts`，9 voice）+ pydub 重叠混音 |
-| 测试 | pytest + pytest-asyncio（后端 359）· vitest（前端 50）|
+| 测试 | pytest + pytest-asyncio（后端 361）· vitest（前端 50）|
 
 ---
 
@@ -112,7 +112,7 @@ OpenTalk/
 │   │   ├── tts/                 # MiMo TTS client + voice 映射 + 合成 + pydub 重叠混音
 │   │   └── logging.py           # 结构化日志
 │   ├── scripts/                 # run_session / replay / eval_emergence / eval_quality
-│   └── tests/                   # 359 测试
+│   └── tests/                   # 361 测试
 ├── frontend/
 │   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + useWebSocket
 ├── docs/                        # 需求规格 + 实现计划（01-05）
@@ -126,7 +126,7 @@ OpenTalk/
 
 ```bash
 # 后端
-cd backend && pytest                  # 359 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS
+cd backend && pytest                  # 361 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS
 
 # 前端
 cd frontend && npm run test           # 组件 + hook 测试（50）

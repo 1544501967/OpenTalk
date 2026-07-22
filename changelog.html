@@ -62,6 +62,21 @@
 </header>
 
 <div class="timeline">
+  <div class="entry fix">
+    <div class="meta">
+      <span class="version">v0.6.2</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag fix">fix</span>
+    </div>
+    <h3>sentence_stream 短句合并</h3>
+    <ul>
+      <li>修复同一发言人的话被碎成多行（如 "但其实呢"+"？"、"自然"+"增长"+"。" 各自成段）</li>
+      <li>空闲切分加 <code>min_idle_emit=6</code>：短 buffer（&lt; 6 字）不空闲 emit，等下个 token 合并</li>
+      <li>从源头减少碎 segment → 前端不分多行 + TTS 合成连贯</li>
+      <li>+2 测试（短 buffer 持有 / 长 buffer 仍 flush）</li>
+    </ul>
+  </div>
+
 
   <div class="entry docs">
     <div class="meta">
