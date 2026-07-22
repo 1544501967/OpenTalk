@@ -21,6 +21,7 @@ Plan §4.5 invariants enforced here:
 from __future__ import annotations
 
 from app.agents.agent import Agent
+from app.config import InterruptConfig
 
 # ---------------------------------------------------------------------------
 # Persona text
@@ -76,6 +77,43 @@ _GUEST_STANCE_EXAMPLE: str = (
 TEMPLATES: dict[str, str] = {
     "host_guest": "主持人 × 嘉宾：结构化访谈，主持人引导追问、嘉宾阐述观点。",
 }
+
+# Template metadata used by ``app.agents.personas`` registry and the
+# ``GET /api/templates`` endpoint.
+TEMPLATE_ID: str = "host_guest"
+TEMPLATE_NAME: str = "主持人 × 嘉宾"
+TEMPLATE_DESCRIPTION: str = (
+    "结构化双人访谈：主持人引导追问、控节奏；嘉宾用具体案例与数据阐述"
+    "观点。打断中等，适合涌现深入、有引导性的访谈对话。"
+)
+
+
+def default_config() -> InterruptConfig:
+    """主持人 × 嘉宾模板默认配置：中等打断。
+
+    * 与 :class:`InterruptConfig` 字段默认值保持一致，确保 P3.1 之前
+      依赖 ``InterruptConfig()`` 默认值的调用路径行为不变。
+    * ``interrupt_frequency`` 0.3、``max_consecutive_interruptions`` 2、
+      ``min_turn_sentences`` 1、``max_monologue_sentences`` 8、
+      ``cooldown_sentences`` 2。
+    * ``candidate_rules``：开启 question_mark / rhetorical_question /
+      topic_transition / long_monologue；关闭 keyword_trigger。
+    """
+    return InterruptConfig(
+        interrupt_frequency=0.3,
+        candidate_rules={
+            "question_mark": True,
+            "rhetorical_question": True,
+            "topic_transition": True,
+            "long_monologue": True,
+            "keyword_trigger": False,
+        },
+        judge_temperature=0.3,
+        max_consecutive_interruptions=2,
+        min_turn_sentences=1,
+        max_monologue_sentences=8,
+        cooldown_sentences=2,
+    )
 
 
 def build_agents(
@@ -145,5 +183,9 @@ __all__ = [
     "HOST_INTERRUPT_TENDENCY",
     "GUEST_INTERRUPT_TENDENCY",
     "TEMPLATES",
+    "TEMPLATE_ID",
+    "TEMPLATE_NAME",
+    "TEMPLATE_DESCRIPTION",
     "build_agents",
+    "default_config",
 ]

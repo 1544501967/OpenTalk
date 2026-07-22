@@ -33,6 +33,7 @@ is the single construction site for the prompt and is exhaustively tested.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
@@ -43,9 +44,24 @@ from app.llm.sentence_stream import Segment, split_into_sentences
 logger = logging.getLogger("opentalk.agent")
 
 # How many most-recent history turns to inject into the system prompt.
-# Plan §4.1 mentions "最近 K 轮"; we default to 6 to bound prompt size while
-# giving the model enough prior context to stay coherent.
+# Plan P2.3: "注入最近 3 轮 transcript，不是全量，避免 context 爆炸"——一轮
+# 定义为「双方各一次发言」，即 2 条 history 条目。3 轮 = 6 条。保持 K=6
+# 与计划匹配，同时控制 prompt 长度，给模型留足引用 / 回应所需的近期上下文。
 HISTORY_WINDOW_K: int = 6
+
+# Some models mimic the peer-role tag (e.g. "【嘉宾】") we inject into user
+# turns (P2.3) and echo it at the start of their own output. Strip it so the
+# transcript content (and downstream TTS) stays clean. Bounded to short labels
+# (≤8 chars inside 【】) to avoid stripping legitimate bracketed content.
+_ROLE_PREFIX_RE = re.compile(r"^【[^】]{1,8}】\s*")
+
+
+def strip_role_prefix(text: str) -> str:
+    """Remove a leading 【role】 tag the model may have echoed.
+
+    Public (no underscore) so tests can import and assert directly.
+    """
+    return _ROLE_PREFIX_RE.sub("", text, count=1)
 
 
 @dataclass
@@ -117,7 +133,9 @@ class Agent:
         Order (deterministic, asserted in tests):
 
         1. Persona block (``self.persona``).
-        2. Role guidance — short, fixed copy explaining what the role does.
+        2. Role guidance — short, fixed copy explaining what the role does
+           plus P2.3 dialogue-quality directives (avoid repetition, cite the
+           peer, push depth, hold the role stance).
         3. Topic.
         4. Stance.
 
@@ -129,6 +147,16 @@ class Agent:
             f"【角色说明】你正在以「{self.role}」身份参与一场双人对话。"
             f"请严格基于上述人设发言，每句以自然标点（。！？.!?）结尾，"
             f"避免一次性输出完整段落。\n\n"
+            f"【对话准则】\n"
+            f"- 避免重复：不要复述自己或对方已经说过的内容；若对方已表达过"
+            f"某个观点，不要再原话重述，要往前推一步。\n"
+            f"- 引用与回应：积极引用对方的具体观点再回应，例如「你刚才提到 X，"
+            f"我想补充……」「关于你说的 Y，我有不同看法……」。\n"
+            f"- 推进深度：通过追问、举例、对比让话题深入；每次发言都应让对话"
+            f"向前一步，而不是原地打转。\n"
+            f"- 角色立场：主持人主动引导、追问、控节奏；嘉宾用具体案例、数据、"
+            f"个人经历阐述观点，避免空泛结论。\n"
+            f"- 自然口语：避免书面化套话、项目符号输出、总结性收尾。\n\n"
             f"【话题】{ctx.topic}\n\n"
             f"【立场】{self.stance}\n"
         )
@@ -140,6 +168,11 @@ class Agent:
         each rendered as ``assistant`` if the original speaker was this agent
         and ``user`` otherwise (so the model sees a coherent back-and-forth
         transcript without leaking peer internals).
+
+        P2.3: peer (user) turns are prefixed with the peer's role label
+        (e.g. ``【嘉宾】xxx``) so the model can naturally cite / respond to
+        "嘉宾 刚才提到 X" — the chat-format role tag alone doesn't tell the
+        model *which* role the user turn came from.
         """
         messages: list[dict[str, str]] = [
             {"role": "system", "content": self._build_system_prompt(ctx)}
@@ -150,8 +183,14 @@ class Agent:
             text = h.get("text", "")
             if not text:
                 continue
-            role = "assistant" if speaker == self.id else "user"
-            messages.append({"role": role, "content": text})
+            if speaker == self.id:
+                role = "assistant"
+                content = text
+            else:
+                role = "user"
+                peer_role = h.get("role", speaker) or speaker
+                content = f"【{peer_role}】{text}"
+            messages.append({"role": role, "content": content})
             has_history = True
         # P1.8: GLM / OpenAI-compatible endpoints reject a messages list with
         # only a system role (智谱 code 1214 "messages 参数非法"). When there
@@ -203,7 +242,12 @@ class Agent:
         )
         try:
             async for segment in split_into_sentences(inner):
-                yield segment
+                # Strip a leading 【role】 tag some models echo (mirrors the
+                # peer-role tag injected in _build_messages, P2.3).
+                yield Segment(
+                    text=strip_role_prefix(segment.text),
+                    forced_split=segment.forced_split,
+                )
         finally:
             # Idempotent: a no-op if ``inner`` already exhausted.
             try:

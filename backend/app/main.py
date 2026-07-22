@@ -19,14 +19,20 @@ import logging
 import os
 import re
 import tempfile
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
 
-from app.agents.personas.host_guest import build_agents
+from app.agents.personas import (
+    build_agents as registry_build_agents,
+    default_config as registry_default_config,
+    list_templates as registry_list_templates,
+)
 from app.config import InterruptConfig, load_app_config
 
 from dotenv import load_dotenv
@@ -39,15 +45,26 @@ from app.dispatcher.dispatcher import (
 )
 from app.dispatcher.ws_sender import (
     DEFAULT_OVERLOAD_TIMEOUT,
+    DEFAULT_SEND_TIMEOUT,
     DEFAULT_WS_OUT_Q_MAXSIZE,
-    ws_sender_loop,
 )
 from app.interruption.judge_task import (
     POISON_CANDIDATE_ID,
     judge_loop,
 )
 from app.llm.client import reset_client_cache
-from app.transcript.accumulator import TranscriptAccumulator
+from app.logging import (
+    LOG_EVENT_RECONNECT,
+    LOG_EVENT_SESSION_LIFECYCLE,
+    configure_logging,
+)
+from app.transcript.accumulator import TranscriptAccumulator, WSEvent
+
+# P3.3: configure structured JSON logging as soon as the app module loads
+# so even import-time log records flow through our formatter. The env
+# overrides (OPEN_TALK_LOG_LEVEL / OPEN_TALK_LOG_FORMAT) keep tests quiet
+# by setting level=WARNING + format=text in conftest.
+configure_logging()
 
 logger = logging.getLogger("opentalk.main")
 
@@ -81,10 +98,290 @@ TRANSCRIPTS_DIR: Path = Path(os.environ.get("OPEN_TALK_TRANSCRIPTS_DIR", "transc
 _SESSION_ID_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
+# ---------------------------------------------------------------------------
+# P3.3 §4.3 reconnect: in-memory session registry
+# ---------------------------------------------------------------------------
+#
+# When a client disconnects mid-session we keep the dispatcher + judge
+# tasks alive for ``SESSION_GRACE_SECONDS`` (default 30s). If the client
+# reconnects within that window with ``{type: "reconnect", session_id,
+# last_event_seq}``, the route handler:
+#
+#   1. Looks up the live ``_SessionState``.
+#   2. Replays every committed WSEvent with ``event_seq > last_event_seq``
+#      to the new WS (synchronous ``send_json`` — bypasses ws_out_q).
+#   3. Spawns a fresh sender task that drains ``ws_out_q`` for events the
+#      dispatcher produces after the reconnect handshake.
+#
+# If no reconnect arrives within the grace window the cleanup task fires:
+# stop_event is set so the dispatcher exits cleanly, then the registry
+# entry is removed. MVP scope: single-process uvicorn (multi-worker
+# deployments would split state across workers — explicitly out of scope
+# per plan P3.3, requires Redis/external coordinator).
+
+SESSION_GRACE_SECONDS: float = float(
+    os.environ.get("OPEN_TALK_SESSION_GRACE_SECONDS", "30")
+)
+
+
+@dataclass
+class _SessionState:
+    """Live per-session state retained across WS reconnects.
+
+    ``sender_lock`` serializes reconnect handshakes so two simultaneous
+    reconnect attempts cannot both spawn a sender task. The lock is held
+    only briefly (during replay + sender swap), never across user code.
+    """
+
+    session_id: str
+    accumulator: TranscriptAccumulator
+    stop_event: asyncio.Event
+    ws_out_q: asyncio.Queue
+    judge_in_q: asyncio.Queue
+    judge_out_q: asyncio.Queue
+    config: InterruptConfig
+    dispatcher_task: Optional[asyncio.Task] = None
+    judge_task: Optional[asyncio.Task] = None
+    sender_task: Optional[asyncio.Task] = None
+    # Mutable slot the sender reads on each iteration; the reconnect
+    # handler points it at the new WebSocket.
+    current_ws: Optional[WebSocket] = None
+    last_active_at: float = field(default_factory=time.monotonic)
+    cleanup_task: Optional[asyncio.Task] = None
+    sender_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+# module-level registry: ``{session_id: _SessionState}``. Single-process
+# only — see module docstring.
+_SESSION_REGISTRY: dict[str, _SessionState] = {}
+
+
+def register_session(state: _SessionState) -> None:
+    """Insert ``state`` into the registry. Idempotent on session_id."""
+    _SESSION_REGISTRY[state.session_id] = state
+    logger.info(
+        "session registered",
+        extra={
+            "event": LOG_EVENT_SESSION_LIFECYCLE,
+            "session_id": state.session_id,
+        },
+    )
+
+
+def unregister_session(session_id: str) -> Optional[_SessionState]:
+    """Pop and return the session state, or ``None`` if not present."""
+    state = _SESSION_REGISTRY.pop(session_id, None)
+    if state is not None:
+        logger.info(
+            "session unregistered",
+            extra={
+                "event": LOG_EVENT_SESSION_LIFECYCLE,
+                "session_id": session_id,
+            },
+        )
+    return state
+
+
+def get_session(session_id: str) -> Optional[_SessionState]:
+    """Look up a live session by id (None if unknown / expired)."""
+    return _SESSION_REGISTRY.get(session_id)
+
+
+async def _cancel_task(task: Optional[asyncio.Task], *, timeout: float = 5.0) -> None:
+    """Best-effort cancel + wait. Never raises."""
+    if task is None or task.done():
+        return
+    try:
+        task.cancel()
+    except Exception:
+        return
+    try:
+        await asyncio.wait_for(task, timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+        pass
+
+
+async def _session_cleanup_later(session_id: str, grace: float) -> None:
+    """Coroutine scheduled when a client disconnects mid-session.
+
+    Sleeps ``grace`` seconds; if no reconnect arrives in that window the
+    session state is torn down (stop_event set, dispatcher/judge/sender
+    tasks awaited, registry entry removed). Cancelled by the reconnect
+    handler when a new WS attaches before the deadline.
+    """
+    try:
+        await asyncio.sleep(grace)
+    except asyncio.CancelledError:
+        return
+    state = _SESSION_REGISTRY.get(session_id)
+    if state is None:
+        return
+    logger.info(
+        "session grace window expired; tearing down",
+        extra={
+            "event": LOG_EVENT_SESSION_LIFECYCLE,
+            "session_id": session_id,
+            "grace_seconds": grace,
+        },
+    )
+    state.stop_event.set()
+    # Wake the judge loop so it observes the poison sentinel cleanly.
+    try:
+        state.judge_in_q.put_nowait(
+            JudgeCandidate(
+                candidate_id=POISON_CANDIDATE_ID,
+                session_id=session_id,
+                speaker="",
+                segment_text="",
+                segment_order=-1,
+                message_id="",
+                is_candidate_point=False,
+                config_version=0,
+            )
+        )
+    except Exception:
+        pass
+    await _cancel_task(state.dispatcher_task)
+    await _cancel_task(state.judge_task)
+    await _cancel_task(state.sender_task)
+    unregister_session(session_id)
+
+
+async def _resilient_sender_loop(
+    state: _SessionState,
+    *,
+    send_timeout: float = DEFAULT_SEND_TIMEOUT,
+) -> None:
+    """Drain ``ws_out_q`` and push events to ``state.current_ws``.
+
+    P3.3 §4.3 reconnect: the sender reads ``state.current_ws`` on every
+    iteration. When the WS disconnects (the route handler sets
+    ``current_ws = None``) the sender drains and discards events — they
+    remain in the accumulator's ``_event_log`` and are replayed on the
+    next reconnect.
+
+    On a ``send_json`` failure the sender marks ``current_ws = None`` so
+    subsequent events drop until a new WS attaches. This avoids the
+    backpressure cascade that would otherwise shut down the dispatcher
+    while the client is briefly disconnected.
+
+    Shutdown: the dispatcher enqueues a ``None`` sentinel via
+    ``ws_out_q.put_nowait(None)`` (see ``_finalize_and_export``); the
+    sender drains any lingering events synchronously and exits.
+    """
+    q = state.ws_out_q
+    while True:
+        event = await q.get()
+        if event is None:
+            # Sentinel: drain synchronously, then exit.
+            while not q.empty():
+                tail = q.get_nowait()
+                if tail is None:
+                    continue
+                ws = state.current_ws
+                if ws is None:
+                    continue
+                try:
+                    payload = tail.to_dict()
+                    await asyncio.wait_for(
+                        ws.send_json(payload), timeout=send_timeout
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "resilient sender drain send failed: %s", exc
+                    )
+                    state.current_ws = None
+            return
+
+        ws = state.current_ws
+        if ws is None:
+            # No client attached — drop. Event is preserved in the
+            # accumulator's event_log and will be replayed on reconnect.
+            continue
+
+        try:
+            payload = event.to_dict()
+        except Exception as exc:
+            logger.error("WSEvent.to_dict failed; dropping: %s", exc)
+            continue
+
+        try:
+            await asyncio.wait_for(ws.send_json(payload), timeout=send_timeout)
+        except Exception as exc:
+            # WS went away (client disconnected, network blip). Mark the
+            # slot as None so we drain until a reconnect arrives. The
+            # route handler's onclose arm schedules cleanup; we don't
+            # trigger it from here.
+            logger.debug("resilient sender send failed: %s", exc)
+            state.current_ws = None
+
+
+async def _replay_events_to_ws(
+    state: _SessionState, ws: WebSocket, last_event_seq: int
+) -> int:
+    """Send every committed event with ``seq > last_event_seq`` to ``ws``.
+
+    Returns the highest ``event_seq`` actually sent (or ``last_event_seq``
+    if nothing was replayed) so the caller can arm the sender with a
+    dedup threshold.
+
+    Sends happen synchronously (``await ws.send_json``) and *outside*
+    ``ws_out_q`` so they cannot interleave with the sender task's
+    post-reconnect deliveries. After replay the sender task takes over
+    for live events.
+    """
+    events = state.accumulator.replay_events_since(last_event_seq)
+    max_sent = last_event_seq
+    for evt in events:
+        try:
+            payload = evt.to_dict()
+            await ws.send_json(payload)
+        except Exception as exc:
+            logger.warning(
+                "replay send failed at seq=%s: %s",
+                getattr(evt, "event_seq", "?"),
+                exc,
+            )
+            break
+        seq = getattr(evt, "event_seq", None)
+        if seq is not None and seq > max_sent:
+            max_sent = seq
+    logger.info(
+        "session replayed events to reconnecting client",
+        extra={
+            "event": LOG_EVENT_RECONNECT,
+            "session_id": state.session_id,
+            "replayed_count": len(events),
+            "last_event_seq": last_event_seq,
+            "max_sent": max_sent,
+        },
+    )
+    return max_sent
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     """Liveness probe."""
     return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Template library (P3.1)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/templates")
+async def list_templates() -> dict:
+    """Return the available persona templates (plan §3 / P3.1).
+
+    Response shape::
+
+        {"templates": [{"id": str, "name": str, "description": str}, ...]}
+
+    Order matches the registry order in
+    :mod:`app.agents.personas` (host_guest first for backward compat).
+    """
+    return {"templates": registry_list_templates()}
 
 
 # ---------------------------------------------------------------------------
@@ -433,38 +730,119 @@ async def _run_judge_with_restart(
 # ---------------------------------------------------------------------------
 
 
+def _apply_config_update(config: InterruptConfig, updates: object) -> int:
+    """Merge a hot ``update_config`` payload into the live session config.
+
+    Plan P2.1 semantics:
+
+    * Top-level fields on :class:`InterruptConfig` are replaced verbatim
+      from ``updates`` (``candidate_rules`` replaces the dict; we do
+      **not** deep-merge individual rule switches — the front-end always
+      sends the full rules dict).
+    * The ``version`` field is **not** taken from the payload — it is
+      monotonically bumped by 1 here so the back-end stays the source of
+      truth for config-version provenance (each segment records the
+      ``config.version`` that was active when it was emitted).
+    * Unknown keys are silently ignored so a front-end sending extra
+      debug fields doesn't break the session.
+    * Invalid values (wrong type / out of range) are skipped without
+      aborting the whole update. Pydantic v2 does not validate on
+      ``setattr`` by default, so we validate each field via a throwaway
+      model construction and only propagate values that pass.
+
+    Returns the new ``config.version`` after the bump.
+
+    The mutation is **mutating in place** — both the dispatcher and the
+    judge task hold the same config reference and pick up the new field
+    values on their next read. Judge snapshots via
+    :meth:`InterruptConfig.model_copy` (plan P2.1) ensure any in-flight
+    candidate evaluation is unaffected.
+    """
+    if not isinstance(updates, dict):
+        return config.version
+    model_cls = type(config)
+    for key, value in updates.items():
+        if key == "version":
+            # Server-owned; never accepted from client.
+            continue
+        if not hasattr(config, key):
+            continue
+        # Validate the single field by constructing a throwaway instance
+        # with just that field overridden. On ValidationError we skip the
+        # field but keep processing the rest of the payload.
+        try:
+            validated = model_cls.model_validate({key: value})
+        except (ValidationError, TypeError, ValueError) as exc:
+            logger.warning(
+                "update_config: ignoring invalid value for %s=%r: %s",
+                key,
+                value,
+                exc,
+            )
+            continue
+        try:
+            setattr(config, key, getattr(validated, key))
+        except (ValidationError, TypeError, ValueError) as exc:
+            logger.warning(
+                "update_config: setattr rejected for %s=%r: %s",
+                key,
+                value,
+                exc,
+            )
+    config.version = config.version + 1
+    return config.version
+
+
 @app.websocket("/ws/session")
 async def ws_session(ws: WebSocket) -> None:
-    """Full session loop (plan §5 P1.4).
+    """Full session loop (plan §5 P1.4) with P3.3 reconnect support.
 
-    Protocol (plan §4.3):
+    Protocol (plan §4.3 + P3.3 reconnect):
 
     * client → server: ``{"type": "start_session", "topic": "...",
       "template": "host_guest", "config": {...}}`` then optionally
       ``{"type": "stop_session"}``.
+    * client → server (reconnect): ``{"type": "reconnect", "session_id":
+      "...", "last_event_seq": N}`` — replays every committed event with
+      ``seq > N`` to this fresh WS and re-attaches the sender to the
+      still-running dispatcher / judge tasks.
     * server → client: ``session_started`` / ``turn_started`` / ``sentence``
-      / ``interruption`` / ``turn_ended`` / ``session_ended`` / ``error``.
+      / ``interruption`` / ``turn_ended`` / ``session_ended`` / ``error`` /
+      ``warning``.
 
-    Wiring:
+    Wiring (new session):
 
     1. Accept the WS, await ``start_session``.
     2. Build the agent pair + accumulator + three queues (``ws_out_q``,
-       ``judge_in_q``, ``judge_out_q``).
-    3. Start the ws_sender task (drains ``ws_out_q`` → ``ws.send_json``)
-       and the mock judge task (drains ``judge_in_q`` → ``judge_out_q``).
-    4. Start :func:`run_session` as a task; concurrently await inbound
-       frames so the client can send ``stop_session``.
-    5. On ``stop_session`` or :class:`WebSocketDisconnect`, set the
-       ``stop_event`` so :func:`run_session` exits gracefully between
-       turns.
+       ``judge_in_q``, ``judge_out_q``) and the :class:`_SessionState`.
+    3. Start the resilient sender task (drains ``ws_out_q`` →
+       ``ws.send_json``, drops when no client attached), the judge task,
+       and the dispatcher task.
+    4. Run an inbound-pump loop so the client can send ``stop_session`` /
+       ``update_config``.
+    5. On ``WebSocketDisconnect`` mark the WS slot empty and schedule a
+       30s cleanup; the dispatcher + judge keep running so the client
+       can reconnect and replay missed events.
+
+    Wiring (reconnect):
+
+    1. Look up the live ``_SessionState`` by ``session_id``. If missing /
+       expired, emit ``error{code: ws_protocol_error}`` and close.
+    2. Cancel any prior sender task and drain ``ws_out_q`` (those events
+       are already in the accumulator's ``_event_log`` and will be
+       replayed).
+    3. Replay every committed event with ``seq > last_event_seq`` directly
+       to the new WS.
+    4. Spawn a fresh resilient sender pointing at the new WS.
+    5. Cancel the pending cleanup task so the grace window resets.
     """
     await ws.accept()
 
-    # ----- 1. wait for start_session -----
+    # ----- 1. wait for first frame (start_session OR reconnect) -----
     try:
         first = await ws.receive_text()
     except WebSocketDisconnect:
-        logger.info("client disconnected before start_session")
+        logger.info("client disconnected before first frame")
         return
 
     try:
@@ -473,18 +851,51 @@ async def ws_session(ws: WebSocket) -> None:
         await _send_error(ws, code="ws_protocol_error", message="invalid JSON start frame")
         return
 
-    if not isinstance(payload, dict) or payload.get("type") != "start_session":
-        await _send_error(ws, code="ws_protocol_error", message="expected start_session frame")
+    if not isinstance(payload, dict):
+        await _send_error(ws, code="ws_protocol_error", message="expected JSON object frame")
         return
 
+    frame_type = payload.get("type")
+    if frame_type == "reconnect":
+        await _run_reconnect_flow(ws, payload)
+        return
+    if frame_type != "start_session":
+        await _send_error(
+            ws,
+            code="ws_protocol_error",
+            message="expected start_session or reconnect frame",
+        )
+        return
+
+    await _run_new_session_flow(ws, payload)
+
+
+async def _run_new_session_flow(ws: WebSocket, payload: dict) -> None:
+    """Spin up a fresh dispatcher + judge + resilient sender, then pump."""
     topic = str(payload.get("topic", "")).strip()
     template = str(payload.get("template", "host_guest"))
     if not topic:
         await _send_error(ws, code="ws_protocol_error", message="start_session.topic is required")
         return
 
+    # P3.1: build the live InterruptConfig from the template's default as
+    # base, then merge any client-supplied ``config`` overrides on top.
+    # Unknown template → registry raises ValueError → ws_protocol_error.
     try:
-        config = InterruptConfig(**(payload.get("config") or {}))
+        base_config = registry_default_config(template)
+    except ValueError as exc:
+        await _send_error(ws, code="ws_protocol_error", message=str(exc))
+        return
+
+    client_overrides = payload.get("config") or {}
+    if not isinstance(client_overrides, dict):
+        client_overrides = {}
+    # ``version`` is server-owned; never accept it from the client.
+    client_overrides = {k: v for k, v in client_overrides.items() if k != "version"}
+    merged_fields = base_config.model_dump()
+    merged_fields.update(client_overrides)
+    try:
+        config = InterruptConfig(**merged_fields)
     except (ValidationError, TypeError) as exc:
         await _send_error(
             ws,
@@ -502,9 +913,9 @@ async def ws_session(ws: WebSocket) -> None:
     except (TypeError, ValueError):
         max_turns = DEFAULT_MAX_TURNS
 
-    # ----- 2. build agents / accumulator / queues -----
+    # ----- build agents / accumulator / queues -----
     try:
-        agent_a, agent_b = build_agents(template=template, topic=topic)
+        agent_a, agent_b = registry_build_agents(template=template, topic=topic)
     except ValueError as exc:
         await _send_error(ws, code="ws_protocol_error", message=str(exc))
         return
@@ -520,20 +931,39 @@ async def ws_session(ws: WebSocket) -> None:
     judge_out_q: asyncio.Queue = asyncio.Queue()
     stop_event = asyncio.Event()
 
+    # P3.3: the dispatcher will assign a session_id via the accumulator
+    # during ``start_session``. We mint one up front here so the registry
+    # key matches what the client receives in ``session_started``.
+    session_id = (payload.get("session_id") or "").strip()
+    if not session_id or not _SESSION_ID_RE.match(session_id):
+        # Generate a fresh filesystem-safe id; client should adopt this
+        # value from the ``session_started`` event for future reconnects.
+        import uuid as _uuid
+
+        session_id = _uuid.uuid4().hex
+
     # Judge task needs the interrupter's persona + interrupt_tendency for
     # the LLM prompt (plan §4.5). Index both speakers by id.
     agent_registry: dict = {agent_a.id: agent_a, agent_b.id: agent_b}
 
-    # ----- 3. start helper tasks -----
-    sender_task = asyncio.create_task(
-        ws_sender_loop(
-            ws,
-            ws_out_q,
-            on_overload=_make_on_overload(stop_event, ws_out_q),
-        ),
-        name="ws_sender",
+    state = _SessionState(
+        session_id=session_id,
+        accumulator=accumulator,
+        stop_event=stop_event,
+        ws_out_q=ws_out_q,
+        judge_in_q=judge_in_q,
+        judge_out_q=judge_out_q,
+        config=config,
+        current_ws=ws,
     )
-    judge_task = asyncio.create_task(
+    register_session(state)
+
+    # ----- start helper tasks (resilient sender + judge + dispatcher) -----
+    state.sender_task = asyncio.create_task(
+        _resilient_sender_loop(state),
+        name=f"ws_sender[{session_id}]",
+    )
+    state.judge_task = asyncio.create_task(
         _run_judge_with_restart(
             judge_in_q,
             judge_out_q,
@@ -542,11 +972,9 @@ async def ws_session(ws: WebSocket) -> None:
             config=config,
             stop_event=stop_event,
         ),
-        name="judge",
+        name=f"judge[{session_id}]",
     )
-
-    # ----- 4. start dispatcher + inbound-pump loop -----
-    dispatcher_task = asyncio.create_task(
+    state.dispatcher_task = asyncio.create_task(
         run_session(
             ws=ws,
             ws_out_q=ws_out_q,
@@ -557,64 +985,172 @@ async def ws_session(ws: WebSocket) -> None:
             config=config,
             judge_in_q=judge_in_q,
             judge_out_q=judge_out_q,
+            session_id=session_id,
             out_dir=TRANSCRIPTS_DIR,
             max_turns=max_turns,
             judge_timeout=DEFAULT_JUDGE_TIMEOUT,
             overload_timeout=DEFAULT_OVERLOAD_TIMEOUT,
             stop_event=stop_event,
         ),
-        name="dispatcher",
+        name=f"dispatcher[{session_id}]",
     )
 
-    # Inbound pump: read frames until disconnect / stop_session / dispatcher exit.
     try:
-        while True:
-            if dispatcher_task.done() or stop_event.is_set():
-                break
-            try:
-                msg = await asyncio.wait_for(ws.receive_text(), timeout=0.5)
-            except asyncio.TimeoutError:
-                continue
-            except WebSocketDisconnect:
-                logger.info("client disconnected mid-session")
-                stop_event.set()
-                break
-            try:
-                evt = json.loads(msg)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(evt, dict) and evt.get("type") == "stop_session":
-                stop_event.set()
-                break
+        await _inbound_pump(state, ws)
     finally:
-        # Signal helpers to wind down, then wait for them so we don't leak.
-        stop_event.set()
-        # Make sure dispatcher exits (it might be blocked on a Judge wait).
-        if not dispatcher_task.done():
-            try:
-                await asyncio.wait_for(dispatcher_task, timeout=10.0)
-            except asyncio.TimeoutError:
-                dispatcher_task.cancel()
-                try:
-                    await dispatcher_task
-                except (asyncio.CancelledError, Exception):
-                    pass
-        # Unblock the judge loop's ``await judge_in_q.get()`` so it can
-        # observe the poison sentinel and exit cleanly.
+        # Client is gone (or stop_session fired). Detach the WS so the
+        # resilient sender stops pushing into the dead socket; schedule
+        # the grace cleanup. The finally runs in the original route task;
+        # we MUST NOT await the dispatcher here or we'd block the response.
+        state.current_ws = None
+        if state.cleanup_task is None or state.cleanup_task.done():
+            state.cleanup_task = asyncio.create_task(
+                _session_cleanup_later(session_id, SESSION_GRACE_SECONDS),
+                name=f"cleanup[{session_id}]",
+            )
+
+
+async def _run_reconnect_flow(ws: WebSocket, payload: dict) -> None:
+    """Handle a ``reconnect`` frame: replay + re-attach sender."""
+    session_id = str(payload.get("session_id", "")).strip()
+    if not session_id or not _SESSION_ID_RE.match(session_id):
+        await _send_error(
+            ws,
+            code="ws_protocol_error",
+            message="reconnect.session_id is required and must be filesystem-safe",
+        )
+        return
+
+    state = get_session(session_id)
+    if state is None:
+        await _send_error(
+            ws,
+            code="ws_protocol_error",
+            message=(
+                f"session {session_id} not found (expired or never started); "
+                "start a new session instead"
+            ),
+        )
+        return
+
+    # ``last_event_seq`` is the highest event_seq the client has already
+    # received (``-1`` if the client saw nothing). Default to -1 for
+    # backward compat with clients that omit the field.
+    raw_seq = payload.get("last_event_seq", -1)
+    try:
+        last_event_seq = int(raw_seq)
+    except (TypeError, ValueError):
+        last_event_seq = -1
+
+    # Stop the grace-window cleanup — the client is back.
+    if state.cleanup_task is not None and not state.cleanup_task.done():
+        state.cleanup_task.cancel()
         try:
-            judge_in_q.put_nowait(_POISON_CANDIDATE)
-        except Exception:
+            await state.cleanup_task
+        except (asyncio.CancelledError, Exception):
             pass
-        for t in (judge_task, sender_task):
-            if not t.done():
-                try:
-                    await asyncio.wait_for(t, timeout=5.0)
-                except asyncio.TimeoutError:
-                    t.cancel()
-                    try:
-                        await t
-                    except (asyncio.CancelledError, Exception):
-                        pass
+        state.cleanup_task = None
+
+    # Serialize against a concurrent reconnect attempt.
+    async with state.sender_lock:
+        # Cancel the prior sender (it's bound to the dead WS).
+        await _cancel_task(state.sender_task)
+        # Drain any pending events the dispatcher already enqueued; they
+        # are in the accumulator's event_log and will be replayed below.
+        while not state.ws_out_q.empty():
+            try:
+                state.ws_out_q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        # Replay missing events to the new WS, *before* arming the sender
+        # so we cannot race with new deliveries.
+        try:
+            await _replay_events_to_ws(state, ws, last_event_seq)
+        except Exception as exc:
+            logger.warning(
+                "replay handshake raised; aborting reconnect: %s", exc
+            )
+            await _send_error(
+                ws,
+                code="ws_protocol_error",
+                message=f"replay failed: {exc}",
+            )
+            return
+        # Attach the new WS + start a fresh sender.
+        state.current_ws = ws
+        state.last_active_at = time.monotonic()
+        state.sender_task = asyncio.create_task(
+            _resilient_sender_loop(state),
+            name=f"ws_sender[reconnect:{session_id}]",
+        )
+
+    # Hand off to the inbound pump for the new WS.
+    try:
+        await _inbound_pump(state, ws)
+    finally:
+        state.current_ws = None
+        if state.cleanup_task is None or state.cleanup_task.done():
+            state.cleanup_task = asyncio.create_task(
+                _session_cleanup_later(session_id, SESSION_GRACE_SECONDS),
+                name=f"cleanup[reconnect:{session_id}]",
+            )
+
+
+async def _inbound_pump(state: _SessionState, ws: WebSocket) -> None:
+    """Read inbound frames until the WS closes, dispatcher exits, or stop.
+
+    Shared by both the new-session and reconnect flows. On
+    :class:`WebSocketDisconnect` the caller's ``finally`` schedules the
+    30s grace cleanup so a brief network blip doesn't tear down the
+    in-flight session.
+    """
+    config = state.config
+    stop_event = state.stop_event
+    dispatcher_task = state.dispatcher_task
+    if dispatcher_task is None:
+        return
+
+    while True:
+        if dispatcher_task.done() or stop_event.is_set():
+            return
+        try:
+            msg = await asyncio.wait_for(ws.receive_text(), timeout=0.5)
+        except asyncio.TimeoutError:
+            continue
+        except WebSocketDisconnect:
+            logger.info(
+                "client disconnected mid-session",
+                extra={
+                    "event": LOG_EVENT_SESSION_LIFECYCLE,
+                    "session_id": state.session_id,
+                },
+            )
+            return
+        try:
+            evt = json.loads(msg)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(evt, dict):
+            continue
+        evt_type = evt.get("type")
+        if evt_type == "stop_session":
+            stop_event.set()
+            return
+        if evt_type == "update_config":
+            # P2.1 hot config update. Mutates the shared config
+            # in place + bumps version; dispatcher / judge_task
+            # pick up new field values on next read. Judge-task
+            # snapshot (model_copy) guarantees any in-flight
+            # candidate evaluation is unaffected.
+            new_version = _apply_config_update(config, evt.get("config"))
+            logger.info(
+                "update_config applied",
+                extra={
+                    "event": LOG_EVENT_SESSION_LIFECYCLE,
+                    "session_id": state.session_id,
+                    "config_version": new_version,
+                },
+            )
 
 
 # Sentinel for unblocking ``judge_loop``'s ``get()`` so it can exit on

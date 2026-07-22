@@ -86,6 +86,11 @@ async def test_build_messages_injects_persona_topic_stance_only(
     assert "远程办公是否降低创造力？" in body  # topic
     assert "保持中立" in body  # stance
 
+    # P2.3: dialogue-quality directives present in the role-guidance section.
+    assert "避免重复" in body
+    assert "引用" in body
+    assert "推进" in body
+
     # Negative invariant (plan §4.5 — the load-bearing assertion).
     assert "interrupt_tendency" not in body
     assert "0.6" not in body  # the literal value must not appear either
@@ -129,6 +134,43 @@ async def test_build_messages_renders_history_with_correct_role_mapping(
     # we expect at least one of each role in the window.
     assert "assistant" in roles
     assert "user" in roles
+
+
+async def test_build_messages_tags_peer_turns_with_role_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2.3: peer (user) turns are prefixed with the peer's role label.
+
+    Own (assistant) turns are not tagged — the chat-format ``assistant`` role
+    already identifies them. Peer turns get a ``【<role>】`` prefix so the
+    model can naturally cite / respond to "嘉宾 刚才提到 X".
+    """
+    captured: list[dict] = []
+
+    async def fake_stream_chat(model, messages, temperature, *, client=None):
+        captured.extend(messages)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(agent_module, "stream_chat", fake_stream_chat)
+
+    agent = _make_agent()
+    ctx = DialogueContext(
+        topic="T",
+        history=[
+            {"speaker": "host", "role": "主持人", "text": "我方观点 A。"},
+            {"speaker": "guest", "role": "嘉宾", "text": "对方观点 B。"},
+        ],
+    )
+    async for _ in agent.stream_sentences(ctx):
+        pass
+
+    rendered = captured[1:]
+    assert len(rendered) == 2
+    # Own turn kept as-is.
+    assert rendered[0] == {"role": "assistant", "content": "我方观点 A。"}
+    # Peer turn prefixed with the peer's role label.
+    assert rendered[1] == {"role": "user", "content": "【嘉宾】对方观点 B。"}
 
 
 # ---------------------------------------------------------------------------

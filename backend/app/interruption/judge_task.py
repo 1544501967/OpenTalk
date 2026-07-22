@@ -155,7 +155,20 @@ async def _process_candidate(
 
     Split out from :func:`judge_loop` so it can be ``await``-ed inside a
     single ``try`` and so the loop body stays shallow.
+
+    P2.1 snapshot semantics: a hot ``update_config`` event may mutate the
+    shared :class:`InterruptConfig` instance between any two ``await``
+    points. To guarantee that one candidate's evaluation never observes
+    a mix of old / new field values (plan P2.1 "绝不回溯当前正在评估的
+    segment"), we deep-copy the config at entry and use the snapshot
+    for the entire body. ``model_copy(deep=True)`` on a Pydantic v2
+    model is cheap (a handful of scalar fields + a small dict).
     """
+    # P2.1: snapshot config so mid-evaluation update_config can't
+    # retroactively change the verdict for the segment that triggered
+    # this candidate.
+    cfg = config.model_copy(deep=True)
+
     # Latency baseline: enqueued_at → start-of-processing. Updated again
     # below to capture the full in-queue + LLM round-trip wall time.
     latency_ms = (time.monotonic() - candidate.enqueued_at) * 1000.0
@@ -169,8 +182,8 @@ async def _process_candidate(
         matched, rule_key = is_candidate(
             candidate.segment_text,
             speaker_count,
-            config.candidate_rules,
-            config=config,
+            cfg.candidate_rules,
+            config=cfg,
         )
     except Exception as exc:
         logger.exception(
@@ -256,7 +269,7 @@ async def _process_candidate(
         other_agent_persona=other_persona,
         other_agent_interrupt_tendency=other_tendency,
         candidate_reason=rule_key,
-        config=config,
+        config=cfg,
         llm_stream_fn=_capturing_stream,
     )
 

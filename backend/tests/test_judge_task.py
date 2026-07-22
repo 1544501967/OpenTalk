@@ -609,6 +609,11 @@ class TestDispatcherJudgeIntegration:
             max_turns=2,
             judge_timeout=1.0,
             overload_timeout=1.0,
+            # P2.1: inject a deterministic RNG so the interrupt_frequency
+            # gate always passes (0.0 < 0.3) and the first candidate
+            # becomes the first interruption, keeping the segment-order
+            # assertion below stable.
+            rng=lambda: 0.0,
         )
 
         # Shutdown the judge.

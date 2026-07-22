@@ -102,37 +102,45 @@ OpenTalk/
 │   ├── app/
 │   │   ├── main.py              # FastAPI 入口 + WS 路由 + 供应商 API
 │   │   ├── config.py            # InterruptConfig / AppConfig
-│   │   ├── agents/              # Agent 抽象 + persona 模板
-│   │   ├── dispatcher/          # 发言权状态机 + WS 背压
+│   │   ├── agents/              # Agent 抽象 + 4 个 persona 模板（访谈/辩论/师生/闲聊）
+│   │   ├── dispatcher/          # 发言权状态机 + WS 背压 + 重连续传
 │   │   ├── interruption/        # 规则预筛 + LLM 裁判 + judge task + 打断执行
 │   │   ├── transcript/          # accumulator + schema + 导出
-│   │   └── llm/                 # OpenAI 兼容 client + 句切
-│   └── tests/                   # 220+ 测试
+│   │   ├── llm/                 # OpenAI 兼容 client + 句切
+│   │   └── logging.py           # 结构化日志
+│   ├── scripts/                 # run_session / replay / eval_emergence / eval_quality
+│   └── tests/                   # 300+ 测试
 ├── frontend/
-│   └── src/                     # React App + DialogueStream + ProviderConfig + useWebSocket
+│   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + useWebSocket
 └── docs/                        # 需求规格 + 实现计划 + 开放问题
 ```
 
 ---
 
-## 🧪 测试
+## 🧪 测试与工具
 
 ```bash
 # 后端
-cd backend && pytest                  # 220+ 测试：状态机/打断/取消契约/transcript/供应商 API
+cd backend && pytest                  # 300+ 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错
 
 # 前端
-cd frontend && npm run test           # 组件 + hook 测试
+cd frontend && npm run test           # 组件 + hook 测试（47）
+
+# 调试 / 度量工具
+python backend/scripts/run_session.py "话题"                    # 跑一次会话
+python backend/scripts/replay.py transcripts/xxx.json           # 重放 transcript 回看对话
+python backend/scripts/eval_emergence.py "话题" -n 3            # 涌现性度量（同话题跑 N 次算 diff）
+python backend/scripts/eval_quality.py transcripts/xxx.json     # LLM-as-judge 对话质量打分
 ```
 
 ---
 
 ## 🗺 路线图
 
-- ✅ **Phase 1 MVP** —— host_guest 模板端到端：句子级打断 + 实时展示 + transcript 导出（涌现性验证：同话题多次运行差异 > 65%）
+- ✅ **Phase 1 MVP** —— host_guest 端到端：句子级打断 + 实时展示 + transcript 导出
 - ✅ **模型供应商配置** —— 前端切换 provider / 模型 / key，原子写 .env
-- ⏳ **Phase 2** —— 完整配置面板（候选规则、打断频率等全参数网页可调）+ 对话质量调优
-- ⏳ **Phase 3** —— 模板库扩展（辩论 / 师生 / 闲聊）+ 涌现性度量脚本 + 工程加固
+- ✅ **Phase 2** —— `interrupt_frequency` 概率门接入 + 配置热更新 + 前端 ConfigPanel 全参数可调（AC5）+ 对话 prompt 强化 + LLM-as-judge 质量评估（AC3，4.6/5）
+- ✅ **Phase 3** —— 4 模板库（访谈/辩论/师生/闲聊）+ 涌现度量脚本（AC1，diff 0.76）+ 工程加固（断线重连+event_seq 续传 / 多级容错 / partial 导出 / structlog）
 - 🔮 **未来** —— 接入独立 TTS 项目，把文字对话转成"两个人真实对话"的语音
 
 ---

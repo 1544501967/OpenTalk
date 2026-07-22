@@ -141,6 +141,13 @@ class TranscriptAccumulator:
         self._message_counter: int = 0
         self._interruption_counter: int = 0
         self._started_at: Optional[float] = None
+        # P3.3 reconnect: append-only log of every committed WSEvent. The
+        # session registry reads this on reconnect to replay events the
+        # client missed while disconnected (``event_seq > last_event_seq``).
+        # Kept *outside* the atomic rollback window: we only append after
+        # the atomic block exits successfully, so a rolled-back call never
+        # leaves a phantom entry.
+        self._event_log: list[WSEvent] = []
         # Injectable clock — tests pass a controllable fake. Defaults to
         # ``time.monotonic`` per the rest of the codebase.
         self._time_fn = time_fn
@@ -238,7 +245,7 @@ class TranscriptAccumulator:
             self._started_at = self._time_fn()
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="session_started",
                 session_id=session_id,
                 event_seq=new_seq,
@@ -248,6 +255,8 @@ class TranscriptAccumulator:
                     "agents": [a.model_dump(mode="json") for a in agents],
                 },
             )
+        self._event_log.append(evt)
+        return evt
 
     def start_turn(self, speaker: str, role: str) -> WSEvent:
         """Begin a new :class:`Message` owned by ``speaker``."""
@@ -272,13 +281,15 @@ class TranscriptAccumulator:
             self._current_message = msg
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="turn_started",
                 speaker=speaker,
                 role=role,
                 event_seq=new_seq,
                 extra={"message_id": msg_id},
             )
+        self._event_log.append(evt)
+        return evt
 
     def append_and_emit(
         self,
@@ -317,7 +328,7 @@ class TranscriptAccumulator:
             msg.content += rec.text
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="sentence",
                 speaker=speaker,
                 segment_order=order,
@@ -329,6 +340,8 @@ class TranscriptAccumulator:
                     "forced_split": segment.forced_split,
                 },
             )
+        self._event_log.append(evt)
+        return evt
 
     def mark_interruption(
         self,
@@ -365,7 +378,7 @@ class TranscriptAccumulator:
             t.interruptions.append(intr)
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="interruption",
                 by=by,
                 target=target,
@@ -380,6 +393,8 @@ class TranscriptAccumulator:
                     "judge_latency_ms": judge_latency_ms,
                 },
             )
+        self._event_log.append(evt)
+        return evt
 
     def close_turn(
         self,
@@ -412,7 +427,7 @@ class TranscriptAccumulator:
             self._current_message = None
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="turn_ended",
                 speaker=speaker,
                 interrupted=interrupted,
@@ -423,6 +438,8 @@ class TranscriptAccumulator:
                     "interrupted_after_segment": interrupted_after_segment,
                 },
             )
+        self._event_log.append(evt)
+        return evt
 
     def finalize(self, transcript_url: str) -> WSEvent:
         """Compute metrics, freeze the transcript, return ``session_ended``."""
@@ -448,13 +465,15 @@ class TranscriptAccumulator:
             )
             self.event_seq = new_seq
             self.committed_seq = new_seq
-            return WSEvent(
+            evt = WSEvent(
                 type="session_ended",
                 session_id=t.session_id,
                 transcript_url=transcript_url,
                 event_seq=new_seq,
                 extra={"metrics": t.metrics.model_dump(mode="json")},
             )
+        self._event_log.append(evt)
+        return evt
 
     # ------------------------------------------------------------------
     # Read access
@@ -462,6 +481,32 @@ class TranscriptAccumulator:
     def get_transcript(self) -> SessionTranscript:
         """Return the current transcript (raises if start_session not called)."""
         return self._require_session()
+
+    def get_event_log(self) -> list[WSEvent]:
+        """P3.3 reconnect support: snapshot of every committed WSEvent.
+
+        Returns a shallow copy so the caller can iterate without worrying
+        about concurrent appends from the dispatcher.
+        """
+        return list(self._event_log)
+
+    def replay_events_since(self, last_event_seq: int) -> list[WSEvent]:
+        """Return every committed event with ``event_seq > last_event_seq``.
+
+        Used by the WS route's reconnect handler to fill the gap while the
+        client was disconnected. ``last_event_seq=-1`` replays everything
+        (including the ``event_seq == 0`` ``session_started`` event).
+        """
+        if last_event_seq is None:
+            last_event_seq = -1
+        # NOTE: do NOT use ``or`` here — ``event_seq == 0`` is falsy and
+        # would be coerced to ``-1``, dropping the session_started event.
+        result: list[WSEvent] = []
+        for e in self._event_log:
+            seq = e.event_seq if e.event_seq is not None else -1
+            if seq > last_event_seq:
+                result.append(e)
+        return result
 
 
 def agent_records_from_agents(agents: list[Any]) -> list[AgentRecord]:

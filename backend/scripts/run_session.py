@@ -36,18 +36,21 @@ DEFAULT_CONFIG = {
 }
 
 
-async def run(topic: str, url: str, budget: float) -> int:
+async def run(topic: str, url: str, budget: float, frequency: float = 0.3) -> int:
     sentences: list[tuple[str, str]] = []
     interruptions: list[dict] = []
     errors: list[dict] = []
     transcript_url: str | None = None
+
+    config = dict(DEFAULT_CONFIG)
+    config["interrupt_frequency"] = frequency
 
     async with websockets.connect(url) as ws:
         await ws.send(json.dumps({
             "type": "start_session",
             "topic": topic,
             "template": "host_guest",
-            "config": DEFAULT_CONFIG,
+            "config": config,
         }))
         print(f"▶ 话题: {topic}\n")
         deadline = asyncio.get_event_loop().time() + budget
@@ -99,8 +102,9 @@ def main() -> int:
     ap.add_argument("topic", nargs="?", default="人工智能会如何改变普通人的日常生活")
     ap.add_argument("--url", default="ws://localhost:8000/ws/session")
     ap.add_argument("--budget", type=float, default=90.0, help="会话时间预算（秒）")
+    ap.add_argument("--frequency", type=float, default=0.3, help="interrupt_frequency 0-1（AC5 验证用）")
     args = ap.parse_args()
-    return asyncio.run(run(args.topic, args.url, args.budget))
+    return asyncio.run(run(args.topic, args.url, args.budget, args.frequency))
 
 
 if __name__ == "__main__":

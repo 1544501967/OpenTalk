@@ -78,6 +78,8 @@ def export(
     accumulator: TranscriptAccumulator,
     view: str = "production",
     out_dir: str | Path = "transcripts",
+    *,
+    partial: bool = False,
 ) -> Path:
     """Serialize the accumulator's transcript to ``out_dir`` and validate it.
 
@@ -91,11 +93,20 @@ def export(
         set per plan §4.4.1.
     out_dir:
         Target directory; created (``parents=True``) if missing.
+    partial:
+        P3.3: when True, additionally write
+        ``{session_id}.partial.json`` containing the same payload as the
+        production view. Plan §4.2 "任意异常路径必须经过 STOPPING→STOPPED
+        → export_partial()". The main ``{session_id}.json`` is still
+        written so existing consumers (incl. tests) keep working — the
+        ``.partial.json`` filename acts as an explicit "this transcript
+        was truncated by an error" marker for downstream tooling.
 
     Returns
     -------
     Path
-        Absolute path of the written JSON file.
+        Absolute path of the **primary** written JSON file (the partial
+        path when ``partial=True``, otherwise the production/debug path).
 
     Raises
     ------
@@ -135,13 +146,29 @@ def export(
         json.dump(payload, f, ensure_ascii=False, indent=2)
         f.write("\n")
 
+    # P3.3: explicit partial marker. Same content as the production view;
+    # the filename itself signals "session did not finish cleanly".
+    partial_path: Path | None = None
+    if partial:
+        partial_filename = f"{transcript.session_id}.partial.json"
+        partial_path = out_path_dir / partial_filename
+        with partial_path.open("w", encoding="utf-8") as f:
+            json.dump(production, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        logger.info(
+            "transcript partial marker written: path=%s bytes=%d",
+            partial_path,
+            partial_path.stat().st_size,
+        )
+
     logger.info(
-        "transcript exported: view=%s path=%s bytes=%d",
+        "transcript exported: view=%s path=%s bytes=%d partial=%s",
         view,
         out_path,
         out_path.stat().st_size,
+        partial,
     )
-    return out_path
+    return partial_path if partial else out_path
 
 
 __all__ = ["export", "SCHEMA_PATH", "VALID_VIEWS"]

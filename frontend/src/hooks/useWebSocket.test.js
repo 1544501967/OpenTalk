@@ -335,3 +335,102 @@ describe('useWebSocket - exponential backoff reconnection', function () {
     expect(result.current.error.message).toContain('max retries')
   })
 })
+
+describe('useWebSocket - P3.3 session resume on reconnect', function () {
+  it('sends a reconnect frame with session_id + last_event_seq on resume', function () {
+    vi.useFakeTimers()
+    var _renderHook = renderHook(function () {
+      return useWebSocket('ws://test.local')
+    })
+    var result = _renderHook.result
+
+    act(function () {
+      result.current.connect({ type: 'start_session', topic: 't', template: 'host_guest' })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateOpen()
+    })
+    // Server emits session_started (seq=0) + 3 sentences (seq 1,2,3).
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'session_started',
+        session_id: 'sid-abc',
+        event_seq: 0,
+      })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'sentence', speaker: 'a', segment_order: 0, text: 'one', event_seq: 1,
+      })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'sentence', speaker: 'a', segment_order: 1, text: 'two', event_seq: 2,
+      })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'sentence', speaker: 'a', segment_order: 2, text: 'three', event_seq: 3,
+      })
+    })
+
+    // Simulate remote close → first reconnect fires after 1s.
+    act(function () {
+      MockWebSocket.instances[0]._simulateRemoteClose()
+    })
+    act(function () {
+      vi.advanceTimersByTime(1000)
+    })
+    expect(MockWebSocket.instances.length).toBe(2)
+    // Open the new socket; onopen should send the reconnect frame.
+    act(function () {
+      MockWebSocket.instances[1]._simulateOpen()
+    })
+    expect(MockWebSocket.instances[1].sent.length).toBe(1)
+    var sent = JSON.parse(MockWebSocket.instances[1].sent[0])
+    expect(sent.type).toBe('reconnect')
+    expect(sent.session_id).toBe('sid-abc')
+    expect(sent.last_event_seq).toBe(3)
+  })
+
+  it('resets resume state on session_ended so next connect starts fresh', function () {
+    var _renderHook = renderHook(function () {
+      return useWebSocket('ws://test.local')
+    })
+    var result = _renderHook.result
+    act(function () {
+      result.current.connect({ type: 'start_session', topic: 't' })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateOpen()
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'session_started', session_id: 'sid-end', event_seq: 0,
+      })
+    })
+    act(function () {
+      MockWebSocket.instances[0]._simulateMessage({
+        type: 'session_ended', session_id: 'sid-end', event_seq: 1,
+      })
+    })
+    // After session_ended, a remote-close-triggered reconnect should NOT
+    // send a reconnect frame (no session_id to resume). It falls back
+    // to the plain connect path (no queued initial message either, so
+    // nothing is sent).
+    vi.useFakeTimers()
+    act(function () {
+      MockWebSocket.instances[0]._simulateRemoteClose()
+    })
+    act(function () {
+      vi.advanceTimersByTime(1000)
+    })
+    expect(MockWebSocket.instances.length).toBe(2)
+    act(function () {
+      MockWebSocket.instances[1]._simulateOpen()
+    })
+    // No reconnect frame, no queued start_session (already consumed by
+    // the first connect).
+    expect(MockWebSocket.instances[1].sent.length).toBe(0)
+  })
+})

@@ -44,11 +44,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from app.agents.agent import Agent, DialogueContext
 from app.config import InterruptConfig
@@ -80,6 +81,25 @@ DEFAULT_JUDGE_TIMEOUT: float = 5.0
 # §5 P1.4 acceptance mentions "5 turn" end-to-end; we default to 4 so a
 # full A-B-A-B fits and tests can override.
 DEFAULT_MAX_TURNS: int = 10  # was 4 — too short for interviews (ended right after a breakoff); 10 ≈ 5 round-trips
+
+# P3.3 §4.2.1 L1 fault tolerance: how many consecutive judge timeouts
+# before the Dispatcher degrades to "no-interrupt" mode (and emits a
+# one-shot ``judge_timeout`` warning event). The session continues —
+# only the judge-dependent interruption path is suppressed.
+DEFAULT_JUDGE_TIMEOUT_DEGRADATION_THRESHOLD: int = 3
+
+# Type alias for the injectable RNG used by the interrupt_frequency gate
+# (plan P2.1). Production passes ``random.random``; tests inject a
+# deterministic stub so ``interrupt_frequency=0.0`` / ``1.0`` boundary
+# cases can be exercised without flakiness.
+RngFn = Callable[[], float]
+
+
+def _default_rng() -> float:
+    """Default RNG — indirection so tests can monkeypatch the module
+    reference if they prefer not to thread the ``rng`` arg through
+    :func:`run_session`."""
+    return random.random()
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +153,16 @@ class _TurnOutcome:
     """Why the inner ``async for`` exited for one speaker.
 
     ``error_*`` fields are populated only when ``end_reason == "error"``.
+
+    P3.3 §4.2.1 / §4.5 additions:
+    * ``judge_timeout_streak`` — running count of consecutive judge
+      timeouts, threaded across turns so the dispatcher can degrade to
+      no-interrupt mode once it hits the threshold.
+    * ``interrupt_skipped`` — True when the turn ended via natural /
+      max_monologue specifically because the consecutive-interrupt cap
+      forced a one-turn cooldown. Used by the dispatcher to reset the
+      consecutive-interrupt counter (otherwise a long monologue after
+      a forced cooldown would itself look like a streak continuation).
     """
 
     end_reason: str  # "natural" | "interrupted" | "max_monologue" | "error"
@@ -140,6 +170,8 @@ class _TurnOutcome:
     last_segment_order: int = -1
     error_code: str = ""
     error_message: str = ""
+    judge_timeout_streak: int = 0
+    interrupt_skipped: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +217,8 @@ async def run_session(
     judge_timeout: float = DEFAULT_JUDGE_TIMEOUT,
     overload_timeout: float = DEFAULT_OVERLOAD_TIMEOUT,
     stop_event: Optional[asyncio.Event] = None,
+    rng: Optional[RngFn] = None,
+    judge_timeout_threshold: int = DEFAULT_JUDGE_TIMEOUT_DEGRADATION_THRESHOLD,
 ) -> None:
     """Drive one full session end-to-end.
 
@@ -222,6 +256,17 @@ async def run_session(
         Optional :class:`asyncio.Event` set by the WS route when the
         client sends ``stop_session``. Checked between segments so a
         graceful stop honors in-flight Judge waits.
+    rng:
+        Optional ``() -> float`` RNG used by the ``interrupt_frequency``
+        probability gate (plan P2.1). Defaults to :func:`random.random`.
+        Tests inject a deterministic stub for boundary-case coverage
+        (``interrupt_frequency=0.0`` → never interrupt; ``1.0`` → always).
+    judge_timeout_threshold:
+        P3.3 §4.2.1 L1: how many consecutive ``judge_timeout`` verdicts
+        before the Dispatcher degrades to "no-interrupt" mode (plan
+        default 3). The session continues — only the judge-dependent
+        interruption path is suppressed, and a one-shot ``error``
+        event with code ``judge_timeout`` is emitted as a warning.
 
     Lifecycle
     ---------
@@ -236,11 +281,30 @@ async def run_session(
     agent_a, agent_b = agents
     speakers: list[Agent] = [agent_a, agent_b]
 
+    # P2.1: RNG for the interrupt_frequency probability gate. Resolved
+    # here (not in the signature default) so a ``None`` arg falls back
+    # to the live :func:`random.random` rather than binding a stale
+    # reference at def-time.
+    rng_fn: RngFn = rng if rng is not None else _default_rng
+
     state: FloorState = FloorState.IDLE
     history: list[dict[str, str]] = []
     error_info: tuple[str, str] | None = None
     turn_open: bool = False
     current_agent: Optional[Agent] = None
+    # P3.3 §4.5 speed-limit: count consecutive interruptions across turns.
+    # Reset to 0 on any natural-end / max_monologue turn. When the counter
+    # already equals ``config.max_consecutive_interruptions``, the next
+    # judge-agreed interrupt is **skipped** for one turn (cooldown), forcing
+    # the speaker to finish a full monologue before another interrupt can
+    # fire. ``consecutive_interrupts`` then resets so the cycle can repeat.
+    consecutive_interrupts: int = 0
+    # P3.3 §4.2.1 L1: count consecutive ``judge_timeout`` verdicts; once
+    # we hit ``judge_timeout_threshold`` we degrade to no-interrupt mode
+    # for the rest of the session and emit one ``judge_timeout`` warning.
+    consecutive_judge_timeouts: int = 0
+    judge_degraded: bool = False
+    judge_warn_emitted: bool = False
 
     # Pre-open the session via accumulator so the session_started event
     # is the first thing the client sees.
@@ -314,6 +378,10 @@ async def run_session(
                 judge_timeout=judge_timeout,
                 overload_timeout=overload_timeout,
                 stop_event=stop_event,
+                rng=rng_fn,
+                consecutive_interrupts=consecutive_interrupts,
+                judge_degraded=judge_degraded,
+                judge_timeout_threshold=judge_timeout_threshold,
             )
             turn_open = False  # _drive_one_turn always closes the turn (or errors)
 
@@ -321,6 +389,58 @@ async def run_session(
                 error_info = (outcome.error_code, outcome.error_message)
                 state = transition(state, FloorEvent.ERROR)
                 break
+
+            # P3.3 §4.2.1 L1: track consecutive judge timeouts across turns.
+            # Once we hit the threshold the session degrades (no-interrupt
+            # mode) and a one-shot warning event is emitted to the client.
+            # The session does NOT abort — only the judge path is suppressed.
+            consecutive_judge_timeouts = outcome.judge_timeout_streak
+            if (
+                not judge_degraded
+                and consecutive_judge_timeouts >= judge_timeout_threshold
+            ):
+                judge_degraded = True
+                logger.warning(
+                    "session %s: judge timed out %d times consecutively; "
+                    "degrading to no-interrupt mode",
+                    sid,
+                    consecutive_judge_timeouts,
+                )
+            if judge_degraded and not judge_warn_emitted:
+                warn_evt = _build_error_event(
+                    "judge_timeout",
+                    f"Judge timed out {consecutive_judge_timeouts} times; "
+                    "switching to no-interrupt mode.",
+                )
+                # Override the type so the client can distinguish a warning
+                # from a fatal session error. The accumulator is the single
+                # event source for protocol events, but warnings bypass it
+                # by design — there is no ``emit_warning`` method.
+                warn_evt.type = "warning"
+                try:
+                    await post_event(
+                        ws_out_q, warn_evt, overload_timeout=overload_timeout
+                    )
+                except WSOverload as exc:
+                    logger.warning(
+                        "could not enqueue judge_timeout warning (overloaded): %s",
+                        exc,
+                    )
+                judge_warn_emitted = True
+
+            # P3.3 §4.5 speed-limit bookkeeping. Interrupt outcomes bump
+            # the counter; non-interrupt outcomes reset it. When the
+            # counter already equals the cap, _drive_one_turn skips the
+            # interrupt for one turn and reports ``interrupt_skipped``,
+            # after which we reset so the next interrupt can fire again.
+            if outcome.end_reason == "interrupted":
+                consecutive_interrupts += 1
+            elif outcome.interrupt_skipped:
+                consecutive_interrupts = 0
+            else:
+                # Natural end / max_monologue / graceful stop — the speaker
+                # finished a full monologue, so the streak is broken.
+                consecutive_interrupts = 0
 
             # Update dialogue history with this turn's full text so the
             # next speaker's system prompt can reference it.
@@ -409,6 +529,10 @@ async def _drive_one_turn(
     judge_timeout: float,
     overload_timeout: float,
     stop_event: Optional[asyncio.Event],
+    rng: RngFn,
+    consecutive_interrupts: int = 0,
+    judge_degraded: bool = False,
+    judge_timeout_threshold: int = DEFAULT_JUDGE_TIMEOUT_DEGRADATION_THRESHOLD,
 ) -> _TurnOutcome:
     """Stream one speaker's monologue until natural end, interrupt, or error.
 
@@ -418,14 +542,41 @@ async def _drive_one_turn(
     Always closes the turn via :meth:`close_turn` before returning, except
     on the ``error`` path where the caller's ``_finalize_and_export``
     handles open-turn cleanup defensively.
+
+    P3.3 §4.5 speed-limit: when ``consecutive_interrupts`` already equals
+    ``config.max_consecutive_interruptions``, the next judge-agreed
+    interrupt is skipped (one-turn cooldown) and the outcome reports
+    ``interrupt_skipped=True`` so the dispatcher resets the streak.
+
+    P3.3 §4.2.1 L1: when ``judge_degraded`` is True (set by the dispatcher
+    after ``judge_timeout_threshold`` consecutive timeouts), judge
+    candidates are not enqueued at all — we still consume any pending
+    verdicts defensively but never interrupt.
     """
     outcome = _TurnOutcome(end_reason="natural")
     agent_iter = current_agent.stream_sentences(ctx)
     sentence_count = 0
+    # P3.3 §4.2.1 L1: per-turn running tally of consecutive judge timeouts.
+    # Bumped on every timeout verdict and reported via outcome so the
+    # dispatcher can degrade once the streak crosses the threshold.
+    local_judge_timeouts: int = 0
     # Sliding window of the current speaker's recent segment texts —
     # forwarded to the Judge via candidate.context so the LLM sees "the
     # last 1-3 sentences" without having to re-read the transcript.
     speaker_recent_sentences: list[str] = []
+
+    # P3.3 §4.5: when the dispatcher enters this turn already at the
+    # consecutive-interrupt cap, the next judge-agreed interrupt is
+    # skipped for one turn (forced cooldown). The outcome reports
+    # ``interrupt_skipped`` so the dispatcher resets the streak after.
+    cooldown_active_on_entry = (
+        config.max_consecutive_interruptions > 0
+        and consecutive_interrupts >= config.max_consecutive_interruptions
+    )
+    # If the cooldown is active on entry, this turn cannot end via interrupt
+    # (the if-condition below blocks it). So any non-error return path is
+    # implicitly a skipped-interrupt outcome — record that once here.
+    outcome.interrupt_skipped = cooldown_active_on_entry
 
     try:
         async for seg in agent_iter:
@@ -434,6 +585,7 @@ async def _drive_one_turn(
                 outcome.end_reason = "natural"
                 outcome.sentence_count = sentence_count
                 outcome.last_segment_order = sentence_count - 1
+                outcome.judge_timeout_streak = local_judge_timeouts
                 end_evt = accumulator.close_turn(
                     current_agent.id,
                     interrupted=False,
@@ -487,6 +639,28 @@ async def _drive_one_turn(
                     "rule_matched": rule_key or "",
                 },
             )
+            # P3.3 §4.2.1 L1: in degraded mode we skip the judge round-trip
+            # entirely (no candidate enqueued, no verdict awaited). The
+            # speaker streams uninterrupted for the rest of the session.
+            if judge_degraded:
+                sentence_count += 1
+                outcome.sentence_count = sentence_count
+                outcome.last_segment_order = sentence_count - 1
+                # Fall through to max_monologue / natural-end checks.
+                if sentence_count >= config.max_monologue_sentences:
+                    end_evt = accumulator.close_turn(
+                        current_agent.id,
+                        interrupted=False,
+                        interrupted_after_segment=outcome.last_segment_order,
+                    )
+                    await post_event(
+                        ws_out_q, end_evt, overload_timeout=overload_timeout
+                    )
+                    outcome.end_reason = "max_monologue"
+                    outcome.judge_timeout_streak = local_judge_timeouts
+                    return outcome
+                continue
+
             await judge_in_q.put(candidate)
             try:
                 verdict = await asyncio.wait_for(
@@ -498,37 +672,75 @@ async def _drive_one_turn(
                     interrupt=False,
                     reason="judge_timeout",
                 )
+                # P3.3 §4.2.1 L1: bump the consecutive-timeout streak. A
+                # successful (non-timeout) verdict resets it below.
+                local_judge_timeouts += 1
+            else:
+                # Reset the streak on any non-timeout verdict (success or
+                # judge_exception / no_candidate / etc.) — only sustained
+                # timeouts trigger degradation.
+                if verdict.reason != "judge_timeout":
+                    local_judge_timeouts = 0
+            # Surface the running streak so the dispatcher can decide when
+            # to degrade (and emit the one-shot warning).
+            outcome.judge_timeout_streak = local_judge_timeouts
 
             sentence_count += 1
             outcome.sentence_count = sentence_count
             outcome.last_segment_order = sentence_count - 1
 
             # 4. Apply verdict (after min_turn_sentences guard).
+            #
+            # P2.1 interrupt_frequency probability gate: even when the
+            # judge says "interrupt", we only fire with probability
+            # ``config.interrupt_frequency``. Low → few interruptions,
+            # high → many (plan §4.5 / AC5). The gate runs *after* the
+            # min_turn_sentences guard so the floor-state contract
+            # (JUDGE_YES_INTERRUPT only on actual interruptions) stays
+            # honest — a skipped interrupt is treated as "no interrupt"
+            # and the floor stays with the current speaker.
+            #
+            # P3.3 §4.5: also short-circuit when ``cooldown_active_on_entry``
+            # — the previous turns already maxed out the consecutive-
+            # interrupt cap, so this turn must let the speaker finish a
+            # full monologue. We report ``interrupt_skipped`` so the
+            # dispatcher resets the streak and the next interrupt can fire.
             if (
                 verdict.interrupt
                 and sentence_count >= config.min_turn_sentences
+                and not cooldown_active_on_entry
             ):
-                # Delegate the teardown (aclose + mark_interruption +
-                # close_turn + WS events) to the single-source executor
-                # (plan §5 P1.5). If anything inside raises, the outer
-                # except clauses below convert it to the appropriate
-                # error path.
-                await apply_interruption(
-                    agent_iter=agent_iter,
-                    accumulator=accumulator,
-                    ws_out_q=ws_out_q,
-                    interrupter_id=other_agent.id,
-                    target_id=current_agent.id,
-                    at_message=current_msg_id,
-                    at_segment=outcome.last_segment_order,
-                    reason=verdict.reason or "judge_interrupt",
-                    rule_matched=verdict.rule_matched,
-                    judge_raw_output=verdict.judge_raw_output,
-                    judge_latency_ms=verdict.judge_latency_ms,
-                    overload_timeout=overload_timeout,
+                if rng() < config.interrupt_frequency:
+                    # Delegate the teardown (aclose + mark_interruption +
+                    # close_turn + WS events) to the single-source executor
+                    # (plan §5 P1.5). If anything inside raises, the outer
+                    # except clauses below convert it to the appropriate
+                    # error path.
+                    await apply_interruption(
+                        agent_iter=agent_iter,
+                        accumulator=accumulator,
+                        ws_out_q=ws_out_q,
+                        interrupter_id=other_agent.id,
+                        target_id=current_agent.id,
+                        at_message=current_msg_id,
+                        at_segment=outcome.last_segment_order,
+                        reason=verdict.reason or "judge_interrupt",
+                        rule_matched=verdict.rule_matched,
+                        judge_raw_output=verdict.judge_raw_output,
+                        judge_latency_ms=verdict.judge_latency_ms,
+                        overload_timeout=overload_timeout,
+                    )
+                    outcome.end_reason = "interrupted"
+                    outcome.judge_timeout_streak = local_judge_timeouts
+                    return outcome
+                # Frequency gate failed → treat as soft skip and keep
+                # streaming the current speaker. Fall through to the
+                # max_monologue / natural-end checks below.
+                logger.debug(
+                    "interrupt_frequency gate skipped candidate %s (freq=%.3f)",
+                    candidate_id,
+                    config.interrupt_frequency,
                 )
-                outcome.end_reason = "interrupted"
-                return outcome
 
             # 5. max_monologue_sentences forces a floor switch (not an
             #    interruption — interrupted=False).
@@ -540,12 +752,14 @@ async def _drive_one_turn(
                 )
                 await post_event(ws_out_q, end_evt, overload_timeout=overload_timeout)
                 outcome.end_reason = "max_monologue"
+                outcome.judge_timeout_streak = local_judge_timeouts
                 return outcome
 
         # async for exited without break → agent stream naturally ended.
         outcome.end_reason = "natural"
         outcome.sentence_count = sentence_count
         outcome.last_segment_order = sentence_count - 1
+        outcome.judge_timeout_streak = local_judge_timeouts
         end_evt = accumulator.close_turn(
             current_agent.id,
             interrupted=False,
@@ -561,6 +775,7 @@ async def _drive_one_turn(
         outcome.error_message = str(exc)
         outcome.sentence_count = sentence_count
         outcome.last_segment_order = sentence_count - 1
+        outcome.judge_timeout_streak = local_judge_timeouts
         # Try to release the agent iterator; do not mask the WS error.
         try:
             await agent_iter.aclose()
@@ -581,6 +796,7 @@ async def _drive_one_turn(
         outcome.error_message = f"{type(exc).__name__}: {exc}"
         outcome.sentence_count = sentence_count
         outcome.last_segment_order = sentence_count - 1
+        outcome.judge_timeout_streak = local_judge_timeouts
         logger.exception(
             "agent %s turn errored: %s",
             current_agent.id,
@@ -666,7 +882,15 @@ async def _finalize_and_export(
     unconditionally — on success it's the production artifact, on
     failure it's the partial artifact (plan §4.2 "任意异常路径必须经过
     STOPPING→STOPPED").
+
+    P3.3: when ``state is ERROR`` (i.e. we arrived via an error path),
+    the exporter is also asked to write a ``.partial.json`` marker file
+    so downstream tooling can distinguish "completed" vs "truncated"
+    sessions.
     """
+    # P3.3: error path → partial marker.
+    partial = state is FloorState.ERROR or error_info is not None
+
     # 1. Emit error event if we arrived via the error path.
     if state is FloorState.ERROR and error_info is not None:
         err_evt = _build_error_event(error_info[0], error_info[1])
@@ -704,8 +928,12 @@ async def _finalize_and_export(
 
     # 4. Always export (full or partial). The exporter writes the file and
     #    schema-validates. We catch+log so the sentinel below still runs.
+    #    P3.3: pass ``partial=True`` on error paths so the exporter also
+    #    writes ``{session_id}.partial.json`` as an explicit marker.
     try:
-        export_transcript(accumulator, view="production", out_dir=out_dir)
+        export_transcript(
+            accumulator, view="production", out_dir=out_dir, partial=partial
+        )
     except Exception as exc:
         logger.error("transcript export failed: %s", exc)
 
@@ -725,5 +953,6 @@ __all__ = [
     "JudgeVerdict",
     "DEFAULT_JUDGE_TIMEOUT",
     "DEFAULT_MAX_TURNS",
+    "RngFn",
     "run_session",
 ]

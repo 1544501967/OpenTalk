@@ -39,3 +39,6 @@ Thumbs.db
 
 # OMC working artifacts (state, run logs) — docs/ has the human-readable copies
 .omc/
+
+# Run artifacts (emergence/quality reports) — regenerated
+reports/

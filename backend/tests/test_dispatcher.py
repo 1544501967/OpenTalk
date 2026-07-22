@@ -516,6 +516,9 @@ class TestRunSessionPaths:
             max_turns=3,
             judge_timeout=0.5,
             overload_timeout=0.5,
+            # P2.1: force the interrupt_frequency gate to always pass so
+            # the mock-judge interrupt actually fires on segment_order=1.
+            rng=lambda: 0.0,
         )
         await _stop_judge(judge_task, judge_in_q)
 
