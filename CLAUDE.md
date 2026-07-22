@@ -31,6 +31,25 @@
 - **前端 JS**：`React.createElement` + `var`（**无 JSX / const / let**，node v16 + vite 4 兼容）
 - 匹配现有代码风格，不引入新范式
 
+## 📏 文件长度约束
+
+单文件不宜过长——超限应拆分（模块 / 辅助函数 / 子组件 / hook）。长文件难读、难测、易冲突。
+
+| 类型 | 软上限（建议拆分） | 硬上限（必须拆分） |
+|------|------------------|------------------|
+| 后端 `.py`（业务逻辑） | 300 行 | 500 行 |
+| 前端 `.jsx` / `.js` | 250 行 | 400 行 |
+| 测试 `_test.py` / `.test.js` | 400 行 | 600 行 |
+
+- **超软上限**：新增功能优先拆到新文件/模块，**不在原文件继续堆叠**
+- **超硬上限**：必须重构拆分（大路由 → router 模块；大组件 → 子组件；长函数 → helpers）
+- **已知技术债**（超硬上限，历史累积，新增功能不得继续堆叠，有机会重构）：
+  - `backend/app/main.py`（~1300 行，所有路由堆在一起）→ 拆 `routers/tts.py` / `routers/provider.py` / `routers/session.py`
+  - `backend/app/dispatcher/dispatcher.py`（~700 行，核心复杂）→ 拆 turn-driver / helpers
+  - `frontend/src/App.jsx`（较长）→ 拆 TTS section / session controls / provider 面板为独立组件
+- 测试文件可适当放宽（setup/mock 占行），但仍避免单文件失控
+- 拆分时保持 import 清晰，避免循环依赖
+
 ## 📡 协议与供应商
 
 - **对话 LLM**：Anthropic 协议（`anthropic` SDK，`AsyncAnthropic`）。可切智谱 `/api/anthropic` / 官方 Anthropic / 兼容网关

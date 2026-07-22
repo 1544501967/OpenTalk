@@ -126,10 +126,10 @@ OpenTalk/
 
 ```bash
 # 后端
-cd backend && pytest                  # 300+ 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错
+cd backend && pytest                  # 359 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS
 
 # 前端
-cd frontend && npm run test           # 组件 + hook 测试（47）
+cd frontend && npm run test           # 组件 + hook 测试（50）
 
 # 调试 / 度量工具
 python backend/scripts/run_session.py "话题"                    # 跑一次会话
