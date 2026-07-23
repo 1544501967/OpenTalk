@@ -64,6 +64,24 @@
 <div class="timeline">
   <div class="entry">
     <div class="meta">
+      <span class="version">v1.1.0</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag feat">feat</span>
+    </div>
+    <h3>音谱可视化视频模板（与 CD 并存）</h3>
+    <ul>
+      <li>第二个视频模板：上传背景图 + 半透明黑遮罩（隐约见背景）+ 底部柱状频谱条 + 字幕 + 标题</li>
+      <li>频谱：<code>numpy FFT</code> 分窗算每帧能量 → 对数频段分箱 → PIL 画柱条（青→紫渐变）</li>
+      <li>渲染：PIL 每帧画（背景 cover + 遮罩 + 柱条 + 字幕/标题 pane）→ JPEG pipe → ffmpeg 合成（无磁盘帧序列）</li>
+      <li>renderer 按 <code>template</code> 分发（cd 现有 / spectrum 新增，CD 代码不动）</li>
+      <li>前端 VideoConfig 加模板选择（CD 转盘 / 音谱可视化）+ 上传文案随模板变</li>
+      <li>POST/下载按 template+size；产物 <code>{id}.video.{template}.{size}.mp4</code></li>
+      <li>+8 后端 / +2 前端测试（460 / 104）</li>
+    </ul>
+  </div>
+
+  <div class="entry">
+    <div class="meta">
       <span class="version">v1.0.0</span>
       <span class="date">2026-07-23</span>
       <span class="tag feat">feat</span>

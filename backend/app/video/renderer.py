@@ -45,6 +45,7 @@ async def render_video(
     size: str,
     out_path,
     *,
+    template: str = "cd",
     spin_seconds: float = 6.0,
     ffmpeg_bin: str = "ffmpeg",
 ):
@@ -54,6 +55,18 @@ async def render_video(
     """
     if size not in VIDEO_PRESETS:
         raise ValueError(f"unknown size {size!r}; expected one of {sorted(VIDEO_PRESETS)}")
+    if template == "spectrum":
+        # Second template: background + mask + FFT bars (CD path untouched).
+        # Imported lazily so spectrum_renderer can import VIDEO_PRESETS from us.
+        from app.video.spectrum_renderer import render_spectrum
+
+        return await asyncio.to_thread(
+            render_spectrum,
+            audio_path, timeline_path, cover_path, title, size, out_path,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+    if template != "cd":
+        raise ValueError(f"unknown template {template!r}; expected 'cd' or 'spectrum'")
     preset = VIDEO_PRESETS[size]
     w, h, cd = preset["w"], preset["h"], preset["cd"]
     cdx = (w - cd) // 2

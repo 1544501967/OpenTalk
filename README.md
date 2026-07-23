@@ -20,8 +20,8 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 - 🔊 **语音合成（TTS）** —— 一键把 transcript 合成"两人真实对话"音频：逐句调小米 MiMo TTS + pydub 重叠混音（打断抢话感）+ 9 种声音（host/guest 不同音色）+ 异步 job（前端按钮→下载 wav）；**TTS 供应商前端可配**（base_url / key / model / 两个音色下拉）
 - 💾 **会话历史** —— SQLite 持久化历史会话（会话结束自动存）：前端历史面板支持搜索 / 筛选 / 查看文字对话 / 播放语音 / 删除
 - ✏️ **Transcript 文本编辑** —— 手动修正流式切分（合并碎片 / 改错字 / 拆长句）：对话结束后整段文本框编辑、保存覆盖；主面板 + 历史详情两处可改，改完重新合成语音
-- 🎬 **播客视频生成** —— 把合成音频渲染成可发抖音的 mp4：CD 转盘（上传封面圆裁铺满 + 整盘旋转）+ 字幕（按 TTS 实际时长对齐）+ 话题标题；9:16 / 1:1 / 16:9 三尺寸；服务端 ffmpeg 异步渲染 + 前端下载
-- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**452 后端 + 102 前端测试**
+- 🎬 **播客视频生成** —— 把合成音频渲染成可发抖音的 mp4：**两种模板**（CD 转盘：上传封面圆裁铺满 + 整盘旋转 / 音谱可视化：上传背景图 + 半透黑遮罩 + 底部 FFT 频谱条）+ 字幕（按 TTS 实际时长对齐）+ 话题标题；9:16 / 1:1 / 16:9 三尺寸；服务端 ffmpeg 异步渲染 + 前端下载
+- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**460 后端 + 104 前端测试**
 
 ---
 
@@ -57,7 +57,7 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 | LLM | Anthropic 协议（anthropic SDK，可切智谱 GLM / 官方 Anthropic / 兼容网关）|
 | TTS | 小米 MiMo TTS（openai SDK，`mimo-v2.5-tts`，9 voice，前端可配供应商/音色）+ pydub 重叠混音 |
 | 视频 | ffmpeg + Pillow（CD 转盘旋转 + 字幕/标题渲染 → mp4，服务端异步渲染）|
-| 测试 | pytest + pytest-asyncio（后端 452）· vitest（前端 102）|
+| 测试 | pytest + pytest-asyncio（后端 460）· vitest（前端 104）|
 
 ---
 
@@ -115,12 +115,12 @@ OpenTalk/
 │   │   ├── transcript/          # accumulator + schema + 导出 + 文本编辑（editor）
 │   │   ├── llm/                 # Anthropic 协议 client + 句切
 │   │   ├── tts/                 # MiMo TTS client + voice 映射 + 合成 + pydub 重叠混音 + 字幕时间轴
-│   │   ├── video/               # CD 转盘渲染（PIL cd_frame + text_pane + ffmpeg renderer）
+│   │   ├── video/               # 视频渲染两模板（CD 转盘 + 音谱：cd_frame / text_pane / spectrum_renderer / renderer）
 │   │   ├── storage/             # SQLite 历史存储（sessions 表 + CRUD）
 │   │   ├── routers/             # 历史 + TTS 供应商 + 视频 API（sessions / tts_provider / video）
 │   │   └── logging.py           # 结构化日志
 │   ├── scripts/                 # run_session / replay / eval_emergence / eval_quality
-│   └── tests/                   # 452 测试
+│   └── tests/                   # 460 测试
 ├── frontend/
 │   └── src/                     # React App + DialogueStream + ProviderConfig + TtsProviderConfig + ConfigPanel + HistoryPanel + TranscriptEditor + VideoConfig + useWebSocket
 ├── docs/                        # 需求规格 + 实现计划（01-05）
@@ -134,10 +134,10 @@ OpenTalk/
 
 ```bash
 # 后端
-cd backend && pytest                  # 452 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS/历史/编辑/TTS供应商/视频
+cd backend && pytest                  # 460 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS/历史/编辑/TTS供应商/视频
 
 # 前端
-cd frontend && npm run test           # 组件 + hook 测试（102）
+cd frontend && npm run test           # 组件 + hook 测试（104）
 
 # 调试 / 度量工具
 python backend/scripts/run_session.py "话题"                    # 跑一次会话
@@ -157,7 +157,8 @@ python backend/scripts/eval_quality.py transcripts/xxx.json     # LLM-as-judge �
 - ✅ **TTS 语音合成** —— 小米 MiMo TTS 接入：逐句合成 + pydub 重叠混音（抢话感）+ 9 voice（host/guest 不同音色）+ 异步 job API + 前端按钮下载 wav（359+50 测试，真实 2.95MB wav 验证）。**文字→语音闭环完成。**
 - ✅ **Transcript 文本编辑** —— 手动修正 LLM 流式切词（如 "超级"|"模式识别机" 被拆两行）：整段文本框编辑（合并 / 改字 / 拆分）+ `PUT /api/sessions/{id}/transcript` 覆盖回写 + 删旧语音 + 同步 segment_count；主面板 / 历史详情两处入口（431+98 测试）
 - ✅ **TTS 供应商前端可配** —— MiMo 协议内：base_url / key / model / 两个音色（9 voice 下拉）前端可配，原子写 `.env` + 清 MiMo client 缓存；`.env` 工具抽到 `app/env_config.py`（main.py 减负 ~120 行，LLM/TTS 供应商端点共享）
-- ✅ **播客视频生成** —— CD 转盘（上传封面圆裁铺满 + 中心孔 + 整盘旋转）+ 字幕（按 TTS 实际时长精确对齐）+ 话题标题 → mp4；9:16 / 1:1 / 16:9 三尺寸；服务端 ffmpeg + Pillow 异步渲染；前端选尺寸 + 上传封面 → 渲染 → 下载（452 + 102 测试）
+- ✅ **播客视频生成** —— CD 转盘（上传封面圆裁铺满 + 中心孔 + 整盘旋转）+ 字幕（按 TTS 实际时长精确对齐）+ 话题标题 → mp4；9:16 / 1:1 / 16:9 三尺寸；服务端 ffmpeg + Pillow 异步渲染；前端选尺寸 + 上传封面 → 渲染 → 下载
+- ✅ **音谱可视化模板** —— 第二个视频模板（与 CD 并存）：上传背景图 + 半透明黑遮罩（隐约见背景）+ 底部柱状频谱条（numpy FFT 实际音谱）+ 字幕 + 标题；前端选模板（CD / 音谱），后端 renderer 按 template 分发（460 + 104 测试）
 
 ---
 

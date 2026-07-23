@@ -129,4 +129,48 @@ describe('VideoConfig generate', function () {
       expect(status.textContent).toContain('ffmpeg boom')
     })
   })
+
+  it('defaults to the cd template', function () {
+    var fetchDouble = makeFetchDouble([])
+    var container = render(
+      React.createElement(VideoConfig, { sessionId: 's1', fetchImpl: fetchDouble }),
+    ).container
+    expect(container.querySelector('[data-testid="video-template"]').value).toBe('cd')
+  })
+
+  it('switching to spectrum sends template in the FormData', async function () {
+    var fetchDouble = makeFetchDouble([
+      { body: { job_id: 'j1', status: 'pending' } },
+      {
+        body: {
+          status: 'done',
+          video_url: '/api/video/s1/download?template=spectrum&size=9:16',
+        },
+      },
+    ])
+    var container = render(
+      React.createElement(VideoConfig, {
+        sessionId: 's1',
+        fetchImpl: fetchDouble,
+        pollIntervalMs: 0,
+      }),
+    ).container
+    fireEvent.change(container.querySelector('[data-testid="video-template"]'), {
+      target: { value: 'spectrum' },
+    })
+    fireEvent.change(container.querySelector('[data-testid="video-cover"]'), {
+      target: { files: [FAKE_FILE] },
+    })
+    await waitFor(function () {
+      expect(container.querySelector('[data-testid="video-generate"]').disabled).toBe(false)
+    })
+    fireEvent.click(container.querySelector('[data-testid="video-generate"]'))
+    await waitFor(function () {
+      expect(fetchDouble.calls.length).toBe(1)
+    })
+    var body = fetchDouble.calls[0].opts.body
+    expect(body instanceof FormData).toBe(true)
+    expect(body.get('template')).toBe('spectrum')
+    expect(body.get('size')).toBe('9:16')
+  })
 })

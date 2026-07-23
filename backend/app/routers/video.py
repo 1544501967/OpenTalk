@@ -42,10 +42,11 @@ VIDEO_JOB_TTL_SECONDS = 600.0
 
 
 class VideoJobState:
-    def __init__(self, job_id: str, session_id: str, size: str) -> None:
+    def __init__(self, job_id: str, session_id: str, size: str, template: str = "cd") -> None:
         self.job_id = job_id
         self.session_id = session_id
         self.size = size
+        self.template = template
         self.status = "pending"
         self.video_url: Optional[str] = None
         self.error: Optional[str] = None
@@ -66,14 +67,20 @@ async def _run_video_job(
     cover_path: str,
     title: str,
     size: str,
+    template: str,
     out_path: str,
 ) -> None:
     state = _VIDEO_JOBS.get(job_id)
     if state is None:  # pragma: no cover - defensive (evicted mid-flight)
         return
     try:
-        await render_video(audio_path, timeline_path, cover_path, title, size, out_path)
-        state.video_url = f"/api/video/{state.session_id}/download?size={size}"
+        await render_video(
+            audio_path, timeline_path, cover_path, title, size, out_path,
+            template=template,
+        )
+        state.video_url = (
+            f"/api/video/{state.session_id}/download?template={template}&size={size}"
+        )
         state.status = "done"
         logger.info(
             "video job done: job=%s session=%s size=%s",
@@ -121,6 +128,7 @@ async def start_video(
     session_id: str,
     cover: UploadFile = File(...),
     size: str = Form("9:16"),
+    template: str = Form("cd"),
 ) -> dict:
     if not _SESSION_ID_RE.match(session_id):
         raise HTTPException(status_code=400, detail="invalid session_id")
@@ -128,6 +136,10 @@ async def start_video(
         raise HTTPException(
             status_code=400,
             detail=f"unknown size; expected one of {sorted(VIDEO_PRESETS)}",
+        )
+    if template not in {"cd", "spectrum"}:
+        raise HTTPException(
+            status_code=400, detail="unknown template; expected 'cd' or 'spectrum'"
         )
     row = await asyncio.to_thread(get_session, session_id)
     if row is None:
@@ -145,10 +157,10 @@ async def start_video(
     cover_path = base / f"{session_id}.cover.png"
     cover_path.write_bytes(await cover.read())
     title = _resolve_title(row.get("transcript_path"), session_id)
-    out_path = base / f"{session_id}.video.{size}.mp4"
+    out_path = base / f"{session_id}.video.{template}.{size}.mp4"
 
     job_id = uuid.uuid4().hex
-    state = VideoJobState(job_id, session_id, size)
+    state = VideoJobState(job_id, session_id, size, template)
     _VIDEO_JOBS[job_id] = state
     state.task = asyncio.create_task(
         _run_video_job(
@@ -158,14 +170,16 @@ async def start_video(
             str(cover_path),
             title,
             size,
+            template,
             str(out_path),
         ),
         name=f"video[{job_id}]",
     )
     logger.info(
-        "video job accepted: job=%s session=%s size=%s", job_id, session_id, size
+        "video job accepted: job=%s session=%s template=%s size=%s",
+        job_id, session_id, template, size,
     )
-    return {"job_id": job_id, "status": "pending", "size": size}
+    return {"job_id": job_id, "status": "pending", "template": template, "size": size}
 
 
 @router.get("/jobs/{job_id}")
@@ -178,6 +192,7 @@ async def get_video_job(job_id: str) -> dict:
         "status": state.status,
         "session_id": state.session_id,
         "size": state.size,
+        "template": state.template,
     }
     if state.status == "done":
         resp["video_url"] = state.video_url
@@ -187,16 +202,20 @@ async def get_video_job(job_id: str) -> dict:
 
 
 @router.get("/{session_id}/download")
-async def download_video(session_id: str, size: str = "9:16") -> FileResponse:
+async def download_video(
+    session_id: str, template: str = "cd", size: str = "9:16"
+) -> FileResponse:
     if not _SESSION_ID_RE.match(session_id):
         raise HTTPException(status_code=400, detail="invalid session_id")
     if size not in VIDEO_PRESETS:
         raise HTTPException(status_code=400, detail="invalid size")
+    if template not in {"cd", "spectrum"}:
+        raise HTTPException(status_code=400, detail="invalid template")
     row = await asyncio.to_thread(get_session, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="session not found")
     base = _session_assets_dir(row, session_id)
-    path = base / f"{session_id}.video.{size}.mp4"
+    path = base / f"{session_id}.video.{template}.{size}.mp4"
     if not path.is_file():
         raise HTTPException(
             status_code=404, detail="video not found (not rendered yet?)"
@@ -204,7 +223,7 @@ async def download_video(session_id: str, size: str = "9:16") -> FileResponse:
     return FileResponse(
         str(path),
         media_type="video/mp4",
-        filename=f"{session_id}.video.{size}.mp4",
+        filename=f"{session_id}.video.{template}.{size}.mp4",
     )
 
 

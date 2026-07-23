@@ -23,10 +23,19 @@ var VIDEO_SIZES = [
   { value: '16:9', label: '16:9 横屏' },
 ]
 
+var VIDEO_TEMPLATES = [
+  { value: 'cd', label: 'CD 转盘（封面旋转）' },
+  { value: 'spectrum', label: '音谱可视化（背景图 + 频谱条）' },
+]
+
 export default function VideoConfig(props) {
   var sessionId = props && props.sessionId
   var fetchImpl = (props && props.fetchImpl) || fetch
   var pollIntervalMs = (props && props.pollIntervalMs) || 1500
+
+  var _stTpl = useState('cd')
+  var template = _stTpl[0]
+  var setTemplate = _stTpl[1]
 
   var _stSize = useState('9:16')
   var size = _stSize[0]
@@ -82,6 +91,7 @@ export default function VideoConfig(props) {
     var form = new FormData()
     form.append('cover', cover)
     form.append('size', size)
+    form.append('template', template)
     fetchImpl('/api/video/' + encodeURIComponent(sessionId), { method: 'POST', body: form })
       .then(function (res) {
         if (!res.ok) throw new Error('POST /api/video failed: ' + res.status)
@@ -145,7 +155,7 @@ export default function VideoConfig(props) {
     React.createElement(
       'summary',
       { style: { cursor: 'pointer', fontSize: 14, fontWeight: 600 } },
-      '生成播客视频（CD 转盘 + 字幕）',
+      '生成播客视频（CD 转盘 / 音谱可视化）',
     ),
     React.createElement(
       'div',
@@ -158,6 +168,21 @@ export default function VideoConfig(props) {
           background: '#fafbfc',
         },
       },
+      React.createElement('label', { style: { display: 'block', fontSize: 12, color: '#666', margin: '0 0 2px' } }, '模板'),
+      React.createElement(
+        'select',
+        {
+          value: template,
+          onChange: function (e) {
+            setTemplate(e.target.value)
+          },
+          'data-testid': 'video-template',
+          style: { padding: '6px 8px', fontSize: 13, marginBottom: '0.5rem' },
+        },
+        VIDEO_TEMPLATES.map(function (t) {
+          return React.createElement('option', { key: t.value, value: t.value }, t.label)
+        }),
+      ),
       React.createElement('label', { style: { display: 'block', fontSize: 12, color: '#666', margin: '0 0 2px' } }, '尺寸'),
       React.createElement(
         'select',
@@ -173,7 +198,7 @@ export default function VideoConfig(props) {
           return React.createElement('option', { key: s.value, value: s.value }, s.label)
         }),
       ),
-      React.createElement('label', { style: { display: 'block', fontSize: 12, color: '#666', margin: '0 0 2px' } }, 'CD 封面图片'),
+      React.createElement('label', { style: { display: 'block', fontSize: 12, color: '#666', margin: '0 0 2px' } }, template === 'spectrum' ? '背景图' : 'CD 封面图片'),
       React.createElement('input', {
         type: 'file',
         accept: 'image/*',

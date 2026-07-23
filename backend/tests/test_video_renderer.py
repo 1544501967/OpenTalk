@@ -123,3 +123,39 @@ def test_render_video_real_small_sample(tmp_path: Path) -> None:
     assert "codec_name=h264" in info
     assert "codec_name=aac" in info
     assert "width=1080" in info and "height=1080" in info
+
+
+def test_render_video_spectrum_dispatches_to_render_spectrum(tmp_path, monkeypatch) -> None:
+    """template='spectrum' must route to render_spectrum (CD path untouched)."""
+    import app.video.spectrum_renderer as sp
+
+    audio, timeline, cover = _write_assets(tmp_path)
+    captured: dict = {}
+
+    def fake(*a, **k):
+        captured["args"] = a
+        captured["kwargs"] = k
+        Path(a[-1]).write_bytes(b"SPECTRUM_MP4")
+        return Path(a[-1])
+
+    monkeypatch.setattr(sp, "render_spectrum", fake)
+    out = asyncio.run(
+        render_video(
+            str(audio), str(timeline), str(cover), "话题", "9:16",
+            str(tmp_path / "o.mp4"), template="spectrum",
+        )
+    )
+    assert captured["args"][0] == str(audio)  # audio_path forwarded
+    assert captured["args"][4] == "9:16"  # size forwarded
+    assert out.read_bytes() == b"SPECTRUM_MP4"
+
+
+def test_render_video_unknown_template_raises(tmp_path) -> None:
+    audio, timeline, cover = _write_assets(tmp_path)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            render_video(
+                str(audio), str(timeline), str(cover), "t", "9:16",
+                str(tmp_path / "o.mp4"), template="vinyl",
+            )
+        )

@@ -180,3 +180,41 @@ def test_post_render_failure_surfaces_error(env, monkeypatch) -> None:
     done = _poll(env["client"], r.json()["job_id"])
     assert done["status"] == "failed"
     assert "boom" in done["error"]
+
+
+def test_post_spectrum_template_routes_template(env, monkeypatch) -> None:
+    captured: dict = {}
+
+    async def fake(audio, timeline, cover, title, size, out, **kw):
+        captured["kw"] = kw
+        Path(out).write_bytes(b"FAKE_MP4")
+        return Path(out)
+
+    monkeypatch.setattr(video_mod, "render_video", fake)
+    _seed(env)
+    r = env["client"].post(
+        "/api/video/sess1",
+        files={"cover": ("c.png", b"x", "image/png")},
+        data={"size": "9:16", "template": "spectrum"},
+    )
+    assert r.status_code == 202
+    assert r.json()["template"] == "spectrum"
+    done = _poll(env["client"], r.json()["job_id"])
+    assert done["status"] == "done"
+    assert done["template"] == "spectrum"
+    assert captured["kw"].get("template") == "spectrum"
+    # download by template+size
+    dl = env["client"].get("/api/video/sess1/download?template=spectrum&size=9:16")
+    assert dl.status_code == 200
+    assert dl.content == b"FAKE_MP4"
+
+
+def test_post_400_bad_template(env, monkeypatch) -> None:
+    _mock_render_ok(monkeypatch)
+    _seed(env)
+    r = env["client"].post(
+        "/api/video/sess1",
+        files={"cover": ("c.png", b"x", "image/png")},
+        data={"size": "9:16", "template": "vinyl"},
+    )
+    assert r.status_code == 400
