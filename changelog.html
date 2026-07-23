@@ -64,6 +64,24 @@
 <div class="timeline">
   <div class="entry">
     <div class="meta">
+      <span class="version">v0.8.0</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag feat">feat</span>
+    </div>
+    <h3>Transcript 文本编辑（手动修正流式切词）</h3>
+    <ul>
+      <li>LLM 流式切分偶在语义未完成处断句（如 <code>"超级"</code> + <code>"模式识别机"</code> 被拆两行）—— 本版给手动兜底</li>
+      <li>整段文本框编辑：每行 <code>[speaker] 文字</code>，删换行=合并、加换行=拆分、直接改=改字</li>
+      <li>新增 <code>PUT /api/sessions/{id}/transcript</code>：重建 + schema 校验 + 原子写回 JSON + 删旧语音 + 同步 segment_count</li>
+      <li>后端 <code>app/transcript/editor.py</code>（纯函数 <code>rebuild_transcript</code>）+ <code>storage/db.update_segment_count</code></li>
+      <li>前端 <code>TranscriptEditor</code>：主面板（结束后）+ 历史详情两处入口；保存后提示重新合成</li>
+      <li>编辑与 TTS 解耦：改完用户自己点「合成语音」</li>
+      <li>+26 后端 / +21 前端测试（417 / 94）</li>
+    </ul>
+  </div>
+
+  <div class="entry">
+    <div class="meta">
       <span class="version">v0.7.0</span>
       <span class="date">2026-07-23</span>
       <span class="tag feat">feat</span>

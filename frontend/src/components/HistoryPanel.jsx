@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import DialogueStream from './DialogueStream.jsx'
+import TranscriptEditor from './TranscriptEditor.jsx'
 
 /**
  * HistoryPanel — browse past OpenTalk sessions (plan §12 R3 history UI).
@@ -348,6 +349,13 @@ export default function HistoryPanel(props) {
         null,
         transcriptEl,
         audioEl,
+        React.createElement(TranscriptEditor, {
+          sessionId: id,
+          initialTranscript: detail && detail.transcript,
+          onSaved: function () {
+            fetchDetail(id)
+          },
+        }),
       )
     }
 

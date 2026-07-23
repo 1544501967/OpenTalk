@@ -29,15 +29,27 @@ import re
 from pathlib import Path
 from typing import Optional
 
+import jsonschema
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
+from pydantic import ValidationError as PydanticValidationError
 
 from app.storage.db import (
     count_sessions,
     delete_session,
     get_session,
     list_sessions,
+    update_audio_path,
+    update_segment_count,
 )
+from app.transcript.editor import (
+    EditorPayload,
+    _atomic_write_json,
+    _unlink_safe,
+    rebuild_transcript,
+)
+from app.transcript.exporter import _load_schema, _strip_debug_fields
+from app.transcript.schema import SessionTranscript
 
 logger = logging.getLogger("opentalk.sessions")
 
@@ -150,6 +162,69 @@ async def get_session_endpoint(session_id: str) -> dict:
         "audio_url": audio_url,
         "transcript": transcript,
     }
+
+
+@router.put("/{session_id}/transcript")
+async def update_transcript_endpoint(
+    session_id: str, payload: EditorPayload
+) -> dict:
+    """Overwrite the session's transcript JSON with the edited messages.
+
+    Receives the front-end's parsed edit (``{messages: [{speaker,
+    segments:[{text}]}]}``), rebuilds a full transcript dict via
+    :func:`rebuild_transcript` (preserving template/config/agents/
+    interruptions/metrics), validates it, and atomically writes it back.
+
+    Side effects: a stale ``{id}.tts.wav`` is removed and the history row's
+    ``audio_path`` is cleared (the old audio no longer matches the edited
+    text); ``segment_count`` is refreshed.
+
+    * 400 — invalid ``session_id``, empty payload, or payload that fails
+            model/schema validation.
+    * 404 — session unknown, no transcript path on record, or transcript file
+            missing/corrupt on disk.
+    * 200 — ``{ok: true, segment_count, wav_cleared}``.
+    """
+    _require_valid_session_id(session_id)
+    row = await asyncio.to_thread(get_session, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    transcript_path = row.get("transcript_path")
+    if not transcript_path:
+        raise HTTPException(status_code=404, detail="transcript not available")
+    original = await asyncio.to_thread(_load_transcript, transcript_path)
+    if original is None:
+        raise HTTPException(status_code=404, detail="transcript file missing")
+
+    try:
+        rebuilt = rebuild_transcript(original, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        SessionTranscript.model_validate(rebuilt)
+    except PydanticValidationError:
+        raise HTTPException(status_code=400, detail="invalid transcript payload")
+
+    production = _strip_debug_fields(rebuilt)
+    try:
+        jsonschema.validate(production, _load_schema())
+    except jsonschema.ValidationError:
+        # Unreachable after model_validate; surface as a server error regardless.
+        raise HTTPException(status_code=500, detail="transcript schema validation failed")
+
+    await asyncio.to_thread(_atomic_write_json, Path(transcript_path), production)
+
+    # Drop any stale synthesized audio so the history player cannot serve
+    # audio for the pre-edit text, then clear the row's audio_path to match.
+    wav_path = Path(transcript_path).parent / f"{session_id}.tts.wav"
+    wav_cleared = await asyncio.to_thread(_unlink_safe, str(wav_path))
+    await asyncio.to_thread(update_audio_path, session_id, None, None)
+
+    seg_count = sum(len(m["segments"]) for m in production["messages"])
+    await asyncio.to_thread(update_segment_count, session_id, seg_count)
+
+    return {"ok": True, "segment_count": seg_count, "wav_cleared": wav_cleared}
 
 
 @router.delete("/{session_id}")

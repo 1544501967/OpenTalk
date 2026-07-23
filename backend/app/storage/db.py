@@ -239,6 +239,26 @@ def update_audio_path(
         conn.close()
 
 
+def update_segment_count(session_id: str, segment_count: int) -> bool:
+    """Patch ``segment_count`` on a saved row after a transcript edit.
+
+    Mirrors :func:`update_audio_path`'s shape (single-column parameterized
+    UPDATE + ``rowcount``). Called by the transcript-edit endpoint once the
+    edited transcript is written so the history list/detail stays consistent.
+    Returns ``True`` if a row was updated.
+    """
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE sessions SET segment_count = ? WHERE session_id = ?",
+            (segment_count, session_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def _unlink_safe(path_str: Optional[str]) -> None:
     """Delete a file, ignoring "missing" (idempotent delete contract)."""
     if not path_str:
@@ -286,5 +306,6 @@ __all__ = [
     "count_sessions",
     "get_session",
     "update_audio_path",
+    "update_segment_count",
     "delete_session",
 ]

@@ -19,7 +19,8 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 - 📦 **结构化导出** —— 带发言者/句子/打断点/时序的 JSON transcript
 - 🔊 **语音合成（TTS）** —— 一键把 transcript 合成"两人真实对话"音频：逐句调小米 MiMo TTS + pydub 重叠混音（打断抢话感）+ 9 种声音（host/guest 不同音色）+ 异步 job（前端按钮→下载 wav）
 - 💾 **会话历史** —— SQLite 持久化历史会话（会话结束自动存）：前端历史面板支持搜索 / 筛选 / 查看文字对话 / 播放语音 / 删除
-- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**391 后端 + 72 前端测试**
+- ✏️ **Transcript 文本编辑** —— 手动修正流式切分（合并碎片 / 改错字 / 拆长句）：对话结束后整段文本框编辑、保存覆盖；主面板 + 历史详情两处可改，改完重新合成语音
+- 🛡 **工程严谨** —— 原子化 transcript（单一事件源）、发言权状态机、背压、取消契约、断线重连、**417 后端 + 94 前端测试**
 
 ---
 
@@ -54,7 +55,7 @@ OpenTalk 让两个各有立场与人设的 AI 嘉宾围绕一个话题展开访�
 | 前端 | React · Vite |
 | LLM | Anthropic 协议（anthropic SDK，可切智谱 GLM / 官方 Anthropic / 兼容网关）|
 | TTS | 小米 MiMo TTS（openai SDK，`mimo-v2.5-tts`，9 voice）+ pydub 重叠混音 |
-| 测试 | pytest + pytest-asyncio（后端 391）· vitest（前端 50）|
+| 测试 | pytest + pytest-asyncio（后端 417）· vitest（前端 94）|
 
 ---
 
@@ -108,16 +109,16 @@ OpenTalk/
 │   │   ├── agents/              # Agent 抽象 + 4 个 persona 模板（访谈/辩论/师生/闲聊）
 │   │   ├── dispatcher/          # 发言权状态机 + WS 背压 + 重连续传
 │   │   ├── interruption/        # 规则预筛 + LLM 裁判 + judge task + 打断执行
-│   │   ├── transcript/          # accumulator + schema + 导出
+│   │   ├── transcript/          # accumulator + schema + 导出 + 文本编辑（editor）
 │   │   ├── llm/                 # Anthropic 协议 client + 句切
 │   │   ├── tts/                 # MiMo TTS client + voice 映射 + 合成 + pydub 重叠混音
 │   │   ├── storage/             # SQLite 历史存储（sessions 表 + CRUD）
 │   │   ├── routers/             # 历史 API（sessions 路由，独立文件）
 │   │   └── logging.py           # 结构化日志
 │   ├── scripts/                 # run_session / replay / eval_emergence / eval_quality
-│   └── tests/                   # 391 测试
+│   └── tests/                   # 417 测试
 ├── frontend/
-│   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + HistoryPanel + useWebSocket
+│   └── src/                     # React App + DialogueStream + ProviderConfig + ConfigPanel + HistoryPanel + TranscriptEditor + useWebSocket
 ├── docs/                        # 需求规格 + 实现计划（01-05）
 ├── CLAUDE.md                    # 项目规则（变更同步 README + changelog）
 └── changelog.html               # 更新日志（时间线网页）
@@ -129,10 +130,10 @@ OpenTalk/
 
 ```bash
 # 后端
-cd backend && pytest                  # 391 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS
+cd backend && pytest                  # 417 测试：状态机/打断/取消契约/transcript/供应商/模板/重连/容错/TTS/历史/编辑
 
 # 前端
-cd frontend && npm run test           # 组件 + hook 测试（72）
+cd frontend && npm run test           # 组件 + hook 测试（94）
 
 # 调试 / 度量工具
 python backend/scripts/run_session.py "话题"                    # 跑一次会话
@@ -150,6 +151,7 @@ python backend/scripts/eval_quality.py transcripts/xxx.json     # LLM-as-judge �
 - ✅ **Phase 2** —— `interrupt_frequency` 概率门接入 + 配置热更新 + 前端 ConfigPanel 全参数可调（AC5）+ 对话 prompt 强化 + LLM-as-judge 质量评估（AC3，4.6/5）
 - ✅ **Phase 3** —— 4 模板库（访谈/辩论/师生/闲聊）+ 涌现度量脚本（AC1，diff 0.76）+ 工程加固（断线重连+event_seq 续传 / 多级容错 / partial 导出 / structlog）
 - ✅ **TTS 语音合成** —— 小米 MiMo TTS 接入：逐句合成 + pydub 重叠混音（抢话感）+ 9 voice（host/guest 不同音色）+ 异步 job API + 前端按钮下载 wav（359+50 测试，真实 2.95MB wav 验证）。**文字→语音闭环完成。**
+- ✅ **Transcript 文本编辑** —— 手动修正 LLM 流式切词（如 "超级"|"模式识别机" 被拆两行）：整段文本框编辑（合并 / 改字 / 拆分）+ `PUT /api/sessions/{id}/transcript` 覆盖回写 + 删旧语音 + 同步 segment_count；主面板 / 历史详情两处入口（417+94 测试）
 
 ---
 

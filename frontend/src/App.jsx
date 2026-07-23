@@ -3,6 +3,7 @@ import DialogueStream from './components/DialogueStream.jsx'
 import ProviderConfig from './components/ProviderConfig.jsx'
 import ConfigPanel from './components/ConfigPanel.jsx'
 import HistoryPanel from './components/HistoryPanel.jsx'
+import TranscriptEditor from './components/TranscriptEditor.jsx'
 import { useWebSocket } from './hooks/useWebSocket.js'
 
 /**
@@ -570,6 +571,16 @@ export default function App() {
               })
             : null,
         )
+      : null,
+
+    // Transcript text editor (manual segment fix-up): shown after the session
+    // ends, alongside the TTS button. key forces a fresh mount per session so
+    // the load state resets between conversations.
+    sessionEnded && sessionEnded.session_id
+      ? React.createElement(TranscriptEditor, {
+          key: sessionEnded.session_id,
+          sessionId: sessionEnded.session_id,
+        })
       : null,
 
     // Silence-ratio warning banner: the backend sets warnings to
