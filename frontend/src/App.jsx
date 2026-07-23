@@ -1,6 +1,7 @@
 import React, { useMemo, useState, useEffect, useRef } from 'react'
 import DialogueStream from './components/DialogueStream.jsx'
 import ProviderConfig from './components/ProviderConfig.jsx'
+import TtsProviderConfig from './components/TtsProviderConfig.jsx'
 import ConfigPanel from './components/ConfigPanel.jsx'
 import HistoryPanel from './components/HistoryPanel.jsx'
 import TranscriptEditor from './components/TranscriptEditor.jsx'
@@ -605,6 +606,7 @@ export default function App() {
 
     // Provider config panel (collapsible).
     React.createElement(ProviderConfig, null),
+    React.createElement(TtsProviderConfig, null),
 
     // P2.2: InterruptConfig panel — local state seed for start_session,
     // live update_config push while running.

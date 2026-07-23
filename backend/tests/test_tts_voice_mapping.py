@@ -62,3 +62,30 @@ def test_available_voices_has_nine_entries() -> None:
     """Spike confirmed 9 voices (Case A precondition)."""
     assert len(AVAILABLE_VOICES) == 9
     assert "mimo_default" in AVAILABLE_VOICES
+
+
+@pytest.mark.parametrize("template", TEMPLATES)
+def test_resolve_voice_env_override_covers_all_templates(
+    monkeypatch, template: str
+) -> None:
+    """TTS_VOICE_PRIMARY/SECONDARY override the first/second speaker of any template."""
+    monkeypatch.setenv("TTS_VOICE_PRIMARY", "苏打")
+    monkeypatch.setenv("TTS_VOICE_SECONDARY", "冰糖")
+    speakers = list(VOICE_MAP[template].keys())
+    assert resolve_voice(speakers[0], template) == "苏打"
+    assert resolve_voice(speakers[1], template) == "冰糖"
+
+
+def test_resolve_voice_override_needs_both_keys(monkeypatch) -> None:
+    """Only one env key set → override does not apply, defaults are used."""
+    monkeypatch.setenv("TTS_VOICE_PRIMARY", "苏打")
+    monkeypatch.delenv("TTS_VOICE_SECONDARY", raising=False)
+    assert resolve_voice("host", "host_guest") == VOICE_MAP["host_guest"]["host"]
+
+
+def test_resolve_voice_no_override_uses_defaults(monkeypatch) -> None:
+    """With no env keys, VOICE_MAP defaults apply."""
+    monkeypatch.delenv("TTS_VOICE_PRIMARY", raising=False)
+    monkeypatch.delenv("TTS_VOICE_SECONDARY", raising=False)
+    assert resolve_voice("host", "host_guest") == VOICE_MAP["host_guest"]["host"]
+    assert resolve_voice("guest", "host_guest") == VOICE_MAP["host_guest"]["guest"]

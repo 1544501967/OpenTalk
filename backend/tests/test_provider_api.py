@@ -14,7 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_module
-from app.main import app, _atomic_write_env, _parse_env_text
+from app.main import app
+from app.env_config import atomic_write_env, parse_env_text
 
 
 # ---------------------------------------------------------------------------
@@ -51,11 +52,11 @@ def client() -> TestClient:
 
 
 # ---------------------------------------------------------------------------
-# _parse_env_text / _atomic_write_env
+# parse_env_text / atomic_write_env
 # ---------------------------------------------------------------------------
 
 
-def test_parse_env_text_preserves_comments_and_blanks() -> None:
+def testparse_env_text_preserves_comments_and_blanks() -> None:
     text = (
         "# header comment\n"
         "\n"
@@ -63,7 +64,7 @@ def test_parse_env_text_preserves_comments_and_blanks() -> None:
         "# mid comment\n"
         "MAIN_MODEL=gpt-4o-mini\n"
     )
-    parsed = _parse_env_text(text)
+    parsed = parse_env_text(text)
     keys = [k for k, _, _ in parsed if k]
     assert keys == ["OPENAI_API_KEY", "MAIN_MODEL"]
     # Comment + blank lines are preserved verbatim.
@@ -73,8 +74,8 @@ def test_parse_env_text_preserves_comments_and_blanks() -> None:
     assert "# mid comment" in raws
 
 
-def test_parse_env_text_strips_surrounding_quotes() -> None:
-    parsed = _parse_env_text('KEY="quoted value"\n')
+def testparse_env_text_strips_surrounding_quotes() -> None:
+    parsed = parse_env_text('KEY="quoted value"\n')
     assert parsed[0][0] == "KEY"
     assert parsed[0][1] == "quoted value"
 
@@ -86,7 +87,7 @@ def test_atomic_write_updates_existing_key(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    present = _atomic_write_env(
+    present = atomic_write_env(
         env,
         {
             "OPENAI_API_KEY": "new",
@@ -103,7 +104,7 @@ def test_atomic_write_updates_existing_key(tmp_path: Path) -> None:
     }
 
     text = env.read_text(encoding="utf-8")
-    parsed = {k: v for k, v, _ in _parse_env_text(text) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(text) if k}
     assert parsed["OPENAI_API_KEY"] == "new"
     assert parsed["OPENAI_BASE_URL"] == "new-url"
     assert parsed["MAIN_MODEL"] == "new-m"
@@ -118,9 +119,9 @@ def test_atomic_write_preserves_other_keys_and_comments(tmp_path: Path) -> None:
         "# keep me\nSOME_OTHER_KEY=keep\nOPENAI_API_KEY=old\n",
         encoding="utf-8",
     )
-    _atomic_write_env(env, {"OPENAI_API_KEY": "rotated"})
+    atomic_write_env(env, {"OPENAI_API_KEY": "rotated"})
     text = env.read_text(encoding="utf-8")
-    parsed = {k: v for k, v, _ in _parse_env_text(text) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(text) if k}
     assert parsed["OPENAI_API_KEY"] == "rotated"
     assert parsed["SOME_OTHER_KEY"] == "keep"
     assert "# keep me" in text
@@ -129,12 +130,12 @@ def test_atomic_write_preserves_other_keys_and_comments(tmp_path: Path) -> None:
 def test_atomic_write_appends_missing_keys(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text("# only a comment\n", encoding="utf-8")
-    present = _atomic_write_env(
+    present = atomic_write_env(
         env,
         {"OPENAI_API_KEY": "fresh", "OPENAI_BASE_URL": "u", "MAIN_MODEL": "m", "JUDGE_MODEL": "j"},
     )
     assert all(present.values())
-    parsed = {k: v for k, v, _ in _parse_env_text(env.read_text(encoding="utf-8")) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(env.read_text(encoding="utf-8")) if k}
     assert parsed == {
         "OPENAI_API_KEY": "fresh",
         "OPENAI_BASE_URL": "u",
@@ -147,22 +148,22 @@ def test_atomic_write_none_value_preserves_existing(tmp_path: Path) -> None:
     """``None`` in the updates dict means "leave existing value untouched"."""
     env = tmp_path / ".env"
     env.write_text("OPENAI_API_KEY=keep-me\nMAIN_MODEL=old\n", encoding="utf-8")
-    present = _atomic_write_env(
+    present = atomic_write_env(
         env,
         {"OPENAI_API_KEY": None, "MAIN_MODEL": "new"},
     )
     assert present["OPENAI_API_KEY"] is True
     assert present["MAIN_MODEL"] is True
-    parsed = {k: v for k, v, _ in _parse_env_text(env.read_text(encoding="utf-8")) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(env.read_text(encoding="utf-8")) if k}
     assert parsed["OPENAI_API_KEY"] == "keep-me"
     assert parsed["MAIN_MODEL"] == "new"
 
 
 def test_atomic_write_creates_file_when_missing(tmp_path: Path) -> None:
     env = tmp_path / "subdir" / ".env"
-    present = _atomic_write_env(env, {"OPENAI_API_KEY": "created"})
+    present = atomic_write_env(env, {"OPENAI_API_KEY": "created"})
     assert present["OPENAI_API_KEY"] is True
-    parsed = {k: v for k, v, _ in _parse_env_text(env.read_text(encoding="utf-8")) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(env.read_text(encoding="utf-8")) if k}
     assert parsed["OPENAI_API_KEY"] == "created"
 
 
@@ -207,7 +208,7 @@ def test_post_provider_writes_env_and_reloads(
     assert "sk-post-123" not in response.text
 
     # .env contents updated.
-    parsed = {k: v for k, v, _ in _parse_env_text(isolated_env.read_text(encoding="utf-8")) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(isolated_env.read_text(encoding="utf-8")) if k}
     assert parsed["OPENAI_API_KEY"] == "sk-post-123"
     assert parsed["OPENAI_BASE_URL"] == "https://example.com/v1"
     assert parsed["MAIN_MODEL"] == "m1"
@@ -243,7 +244,7 @@ def test_post_provider_empty_api_key_preserves_existing(
     body = response.json()
     assert body["key_set"] is True
 
-    parsed = {k: v for k, v, _ in _parse_env_text(isolated_env.read_text(encoding="utf-8")) if k}
+    parsed = {k: v for k, v, _ in parse_env_text(isolated_env.read_text(encoding="utf-8")) if k}
     assert parsed["OPENAI_API_KEY"] == "existing-secret"
     assert parsed["OPENAI_BASE_URL"] == "https://new.example.com/v1"
     assert parsed["MAIN_MODEL"] == "m2"

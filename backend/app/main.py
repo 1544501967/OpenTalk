@@ -71,7 +71,9 @@ from app.tts.mimo_client import (
 # package so main.py only registers the router here — all routes live in
 # app/routers/sessions.py (CLAUDE.md file-length guard on main.py).
 from app.routers import sessions as sessions_router
+from app.routers import tts_provider as tts_provider_router
 from app.storage.db import init_db, update_audio_path
+from app.env_config import atomic_write_env, parse_env_text, resolve_env_path
 
 # P3.3: configure structured JSON logging as soon as the app module loads
 # so even import-time log records flow through our formatter. The env
@@ -106,6 +108,7 @@ app.add_middleware(
 # History API (browse / search / detail / delete past sessions). All routes
 # live in app/routers/sessions.py; main.py only registers the router here.
 app.include_router(sessions_router.router)
+app.include_router(tts_provider_router.router)
 
 # Ensure the SQLite history DB + sessions table exist before the first
 # request. Idempotent; per-call schema insurance lives in storage.db._connect
@@ -421,136 +424,6 @@ _PROVIDER_ENV_KEYS: tuple[str, ...] = (
 )
 
 
-def _resolve_env_path() -> Path:
-    """Return the absolute path of the ``.env`` the app loaded at startup.
-
-    Mirrors ``pydantic-settings``' default (cwd-relative ``.env``) and exposes
-    an override (``OPENTALK_ENV_PATH``) for tests so they never touch the real
-    ``backend/.env``.
-    """
-    override = os.environ.get("OPENTALK_ENV_PATH")
-    if override:
-        return Path(override).expanduser().resolve()
-    return Path.cwd() / ".env"
-
-
-def _parse_env_text(text: str) -> list[tuple[str, str, str]]:
-    """Split ``.env`` text into ``(key, value, raw_line)`` triples.
-
-    Preserves comment / blank lines by emitting ``("", "", raw_line)`` for
-    them so the writer can reproduce the file byte-for-byte except for the
-    keys being updated.
-
-    A line is treated as a key assignment iff it matches ``^KEY=VALUE$``
-    where KEY is ``[A-Za-z_][A-Za-z0-9_]*``. Surrounding whitespace around
-    value is stripped; surrounding quotes are kept (we don't reinterpret
-    them — we always write unquoted values, which is consistent with the
-    existing hand-written ``backend/.env``).
-    """
-    parsed: list[tuple[str, str, str]] = []
-    for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            parsed.append(("", "", raw))
-            continue
-        if "=" not in raw:
-            parsed.append(("", "", raw))
-            continue
-        head, _, tail = raw.partition("=")
-        key = head.strip()
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
-            parsed.append(("", "", raw))
-            continue
-        # Strip a single pair of surrounding quotes (single or double) if present.
-        value = tail.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        parsed.append((key, value, raw))
-    return parsed
-
-
-def _render_env_lines(parsed: list[tuple[str, str, str]]) -> list[str]:
-    """Reconstruct .env lines from the parsed structure (no trailing newline)."""
-    out: list[str] = []
-    for key, value, raw in parsed:
-        if key:
-            out.append(f"{key}={value}")
-        else:
-            out.append(raw)
-    return out
-
-
-def _atomic_write_env(path: Path, updates: dict[str, Optional[str]]) -> dict[str, bool]:
-    """Atomically rewrite ``path`` applying ``updates``.
-
-    * ``updates[key] = "value"`` sets the key (inserted at end if absent).
-    * ``updates[key] = None`` means "leave existing value untouched".
-
-    Returns a dict mapping each updated key to whether it is now present
-    in the file (used to report ``key_set`` to the caller). Other lines
-    (comments, unrelated keys, blank lines) are preserved verbatim.
-
-    Writes to a temp file in the same directory then ``os.replace`` swaps
-    it into place — atomic on POSIX so a crash mid-write never leaves a
-    half-edited ``.env``.
-    """
-    if path.exists():
-        original = path.read_text(encoding="utf-8")
-        parsed = _parse_env_text(original)
-    else:
-        parsed = []
-
-    # Apply in-place updates for existing keys; track which ones we still need
-    # to append.
-    still_to_set: dict[str, str] = {k: v for k, v in updates.items() if v is not None}
-    new_parsed: list[tuple[str, str, str]] = []
-    for key, value, raw in parsed:
-        if key in still_to_set:
-            new_parsed.append((key, still_to_set[key], f"{key}={still_to_set[key]}"))
-            del still_to_set[key]
-        else:
-            new_parsed.append((key, value, raw))
-
-    # Append any keys that weren't already present.
-    needs_leading_blank = bool(new_parsed) and new_parsed[-1][2].strip() != ""
-    for key, value in still_to_set.items():
-        if needs_leading_blank:
-            new_parsed.append(("", "", ""))
-            needs_leading_blank = False
-        line = f"{key}={value}"
-        new_parsed.append((key, value, line))
-
-    rendered = "\n".join(_render_env_lines(new_parsed))
-    if not rendered.endswith("\n"):
-        rendered += "\n"
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(rendered)
-        os.replace(tmp_name, path)
-    except Exception:
-        # Best-effort cleanup of the temp file on failure path.
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-    # Report presence for every key the caller asked about (incl. "leave alone").
-    present: dict[str, bool] = {}
-    final_keys = {k for k, _, _ in new_parsed if k}
-    for k, v in updates.items():
-        if v is not None:
-            present[k] = bool(v)
-        else:
-            present[k] = k in final_keys and any(
-                kk == k and vv for kk, vv, _ in new_parsed
-            )
-    return present
 
 
 class ProviderUpdate(BaseModel):
@@ -575,13 +448,13 @@ async def get_provider() -> dict:
     Never returns the API key value — only ``key_set`` (whether the .env
     currently has a non-empty ``OPENAI_API_KEY``).
     """
-    env_path = _resolve_env_path()
+    env_path = resolve_env_path()
     key_set = False
     base_url = ""
     main_model = ""
     judge_model = ""
     if env_path.is_file():
-        parsed = _parse_env_text(env_path.read_text(encoding="utf-8"))
+        parsed = parse_env_text(env_path.read_text(encoding="utf-8"))
         lookup = {k: v for k, v, _ in parsed if k}
         key_set = bool(lookup.get("OPENAI_API_KEY"))
         base_url = lookup.get("OPENAI_BASE_URL", "") or ""
@@ -610,7 +483,7 @@ async def update_provider(payload: ProviderUpdate) -> dict:
     the write we reload env vars, refresh ``_APP_CFG``, and clear the LLM
     client singleton so subsequent calls pick up the new credentials.
     """
-    env_path = _resolve_env_path()
+    env_path = resolve_env_path()
 
     updates: dict[str, Optional[str]] = {
         # Empty / whitespace-only api_key means "leave the existing key alone".
@@ -621,7 +494,7 @@ async def update_provider(payload: ProviderUpdate) -> dict:
     }
 
     try:
-        present = _atomic_write_env(env_path, updates)
+        present = atomic_write_env(env_path, updates)
     except OSError as exc:
         logger.error("failed to rewrite .env at %s: %s", env_path, exc)
         raise HTTPException(status_code=500, detail=f"failed to write .env: {exc}") from exc
@@ -726,7 +599,7 @@ _TTS_JOBS: dict[str, TTSJobState] = {}
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Write ``data`` to ``path`` atomically (tempfile + ``os.replace``).
 
-    Same POSIX-atomic pattern as :func:`_atomic_write_env` so a crash mid-write
+    Same POSIX-atomic pattern as :func:`atomic_write_env` so a crash mid-write
     never leaves a half-written ``.tts.wav`` that the download route would
     then stream to the client.
     """

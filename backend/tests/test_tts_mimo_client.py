@@ -291,3 +291,13 @@ def test_singleton_reuses_client(monkeypatch) -> None:
     c1 = mimo_client.get_mimo_client()
     c2 = mimo_client.get_mimo_client()
     assert c1 is c2
+
+
+def test_resolve_model_defaults_to_mimo_v2(monkeypatch) -> None:
+    monkeypatch.delenv("MIMO_TTS_MODEL", raising=False)
+    assert mimo_client._resolve_model() == "mimo-v2.5-tts"
+
+
+def test_resolve_model_env_override(monkeypatch) -> None:
+    monkeypatch.setenv("MIMO_TTS_MODEL", "custom-tts-v1")
+    assert mimo_client._resolve_model() == "custom-tts-v1"

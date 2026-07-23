@@ -110,6 +110,15 @@ def _resolve_env() -> tuple[Optional[str], str]:
     return api_key, base_url
 
 
+def _resolve_model() -> str:
+    """Return the TTS model id, overridable via ``MIMO_TTS_MODEL`` env.
+
+    Defaults to :data:`MIMO_TTS_MODEL` (``mimo-v2.5-tts``) so behavior is
+    unchanged unless the provider-config API wrote a custom model.
+    """
+    return os.environ.get("MIMO_TTS_MODEL") or MIMO_TTS_MODEL
+
+
 def get_mimo_client() -> Any:
     """Return a process-wide singleton ``AsyncOpenAI`` pointed at MiMo.
 
@@ -211,7 +220,7 @@ async def synthesize_segment(
         {"role": "assistant", "content": text},
     ]
     request_kwargs = dict(
-        model=MIMO_TTS_MODEL,
+        model=_resolve_model(),
         messages=messages,
         audio={"format": "wav", "voice": voice},
         timeout=REQUEST_TIMEOUT,

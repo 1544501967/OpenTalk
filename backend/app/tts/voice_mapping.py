@@ -17,6 +17,7 @@ is trivially unit-testable and never touches the network.
 from __future__ import annotations
 
 import logging
+import os
 
 logger = logging.getLogger("opentalk.tts.voice")
 
@@ -72,6 +73,19 @@ def resolve_voice(speaker: str, template: str) -> str:
             f"unknown template: {template!r}. "
             f"Supported: {sorted(VOICE_MAP.keys())}"
         ) from exc
+    # Env override (provider-config API): TTS_VOICE_PRIMARY / TTS_VOICE_SECONDARY
+    # apply to the first / second speaker of any template, so two configured
+    # voices cover all templates uniformly. Both must be set to take effect.
+    primary = os.environ.get("TTS_VOICE_PRIMARY")
+    secondary = os.environ.get("TTS_VOICE_SECONDARY")
+    if primary and secondary:
+        speaker_order = list(voices.keys())
+        if speaker == speaker_order[0]:
+            return primary
+        if len(speaker_order) > 1 and speaker == speaker_order[1]:
+            return secondary
+        # Speaker not in the first two slots under override → fall through to
+        # the default lookup + fallback below.
     voice = voices.get(speaker)
     if voice is None:
         fallback = next(iter(voices.values()))

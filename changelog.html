@@ -64,6 +64,24 @@
 <div class="timeline">
   <div class="entry">
     <div class="meta">
+      <span class="version">v0.9.0</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag feat">feat</span>
+    </div>
+    <h3>TTS 供应商前端可配</h3>
+    <ul>
+      <li>TTS 和 LLM 一样可在前端配：base_url / api_key / model / 两个音色（9 voice 下拉）</li>
+      <li>新增 <code>GET/POST /api/tts-provider</code>：原子写 <code>.env</code>（5 个 TTS key）+ 清 MiMo client 缓存</li>
+      <li>MiMo 协议内可配（仍用 <code>chat.completions + audio</code>）；voice 用 primary/secondary 两个下拉，按模板发言人顺序覆盖全部模板</li>
+      <li><code>mimo_client</code> 的 model 改从 env 读；<code>voice_mapping.resolve_voice</code> 加 env override</li>
+      <li>重构：<code>.env</code> 原子读写工具抽到 <code>app/env_config.py</code>（LLM + TTS 供应商端点共享，main.py 减负 ~120 行）</li>
+      <li>前端新增 <code>TtsProviderConfig</code> 面板</li>
+      <li>+14 后端 / +4 前端测试（431 / 98）</li>
+    </ul>
+  </div>
+
+  <div class="entry">
+    <div class="meta">
       <span class="version">v0.8.0</span>
       <span class="date">2026-07-23</span>
       <span class="tag feat">feat</span>
