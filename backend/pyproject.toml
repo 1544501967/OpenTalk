@@ -18,6 +18,8 @@ dependencies = [
     "jsonschema>=4.21",
     "python-dotenv>=1.0",
     "pydub>=0.25",
+    "Pillow>=10",
+    "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]

@@ -64,6 +64,26 @@
 <div class="timeline">
   <div class="entry">
     <div class="meta">
+      <span class="version">v1.0.0</span>
+      <span class="date">2026-07-23</span>
+      <span class="tag feat">feat</span>
+    </div>
+    <h3>播客视频生成（CD 转盘 + 字幕 → mp4）</h3>
+    <ul>
+      <li>把合成音频渲染成可发抖音的 mp4：CD 转盘（上传封面圆裁铺满 + 中心孔 + 整盘旋转）+ 字幕（按 TTS 实际时长对齐）+ 话题标题</li>
+      <li>9:16 / 1:1 / 16:9 三尺寸；深色背景 + 底部白字黑描边字幕</li>
+      <li>服务端 ffmpeg + Pillow 异步渲染（POST → job → 轮询 → 下载，复用 TTS job 模式）</li>
+      <li>字幕时间轴：TTS 合成持久化每段 <code>duration_ms</code>（<code>tts/timeline.py</code>）→ 累加成时间轴精确对齐</li>
+      <li>CD 渲染：PIL 画静态盘（封面圆裁 + 黑盘 + 中心孔）+ ffmpeg <code>rotate</code> 旋转 + <code>overlay</code> 叠加字幕/标题 PNG</li>
+      <li>绕过 homebrew ffmpeg 无 libass/freetype：用 PIL <code>text_pane</code> 画文本 + <code>overlay</code>（非 drawtext/subtitles）</li>
+      <li>新增 <code>app/video/</code>（cd_frame + text_pane + renderer）+ <code>routers/video.py</code> + 前端 <code>VideoConfig</code></li>
+      <li>需求/实现文档：<code>docs/06</code> + <code>docs/07</code>（deep-interview 7 轮）</li>
+      <li>+15 后端 / +4 前端测试（452 / 102）</li>
+    </ul>
+  </div>
+
+  <div class="entry">
+    <div class="meta">
       <span class="version">v0.9.0</span>
       <span class="date">2026-07-23</span>
       <span class="tag feat">feat</span>

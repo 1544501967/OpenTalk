@@ -5,6 +5,7 @@ import TtsProviderConfig from './components/TtsProviderConfig.jsx'
 import ConfigPanel from './components/ConfigPanel.jsx'
 import HistoryPanel from './components/HistoryPanel.jsx'
 import TranscriptEditor from './components/TranscriptEditor.jsx'
+import VideoConfig from './components/VideoConfig.jsx'
 import { useWebSocket } from './hooks/useWebSocket.js'
 
 /**
@@ -580,6 +581,15 @@ export default function App() {
     sessionEnded && sessionEnded.session_id
       ? React.createElement(TranscriptEditor, {
           key: sessionEnded.session_id,
+          sessionId: sessionEnded.session_id,
+        })
+      : null,
+
+    // Podcast video (CD turntable + subtitles): shown after the session ends,
+    // needs the synthesized audio. Reuses the same sessionEnded gate.
+    sessionEnded && sessionEnded.session_id
+      ? React.createElement(VideoConfig, {
+          key: 'video-' + sessionEnded.session_id,
           sessionId: sessionEnded.session_id,
         })
       : null,

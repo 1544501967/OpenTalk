@@ -61,6 +61,7 @@ from app.logging import (
 )
 from app.transcript.accumulator import TranscriptAccumulator, WSEvent
 from app.tts import synthesize_session
+from app.tts.timeline import write_timeline
 from app.tts.mimo_client import (
     MimoAuthError,
     MimoConfigError,
@@ -72,6 +73,7 @@ from app.tts.mimo_client import (
 # app/routers/sessions.py (CLAUDE.md file-length guard on main.py).
 from app.routers import sessions as sessions_router
 from app.routers import tts_provider as tts_provider_router
+from app.routers import video as video_router
 from app.storage.db import init_db, update_audio_path
 from app.env_config import atomic_write_env, parse_env_text, resolve_env_path
 
@@ -109,6 +111,7 @@ app.add_middleware(
 # live in app/routers/sessions.py; main.py only registers the router here.
 app.include_router(sessions_router.router)
 app.include_router(tts_provider_router.router)
+app.include_router(video_router.router)
 
 # Ensure the SQLite history DB + sessions table exist before the first
 # request. Idempotent; per-call schema insurance lives in storage.db._connect
@@ -639,6 +642,12 @@ async def _run_tts_job(job_id: str, transcript: dict) -> None:
         wav, report = await synthesize_session(transcript)
         out_path = TRANSCRIPTS_DIR / f"{state.session_id}.tts.wav"
         _atomic_write_bytes(out_path, wav)
+        # Persist the per-segment timeline (duration/start/end) so the video
+        # renderer can align subtitles precisely. Best-effort: never blocks TTS.
+        try:
+            write_timeline(report, state.session_id, TRANSCRIPTS_DIR)
+        except Exception as exc:  # pragma: no cover - best-effort
+            logger.warning("could not write tts timeline: %s", exc)
 
         warnings: list[str] = []
         if report.total_segments > 0:
